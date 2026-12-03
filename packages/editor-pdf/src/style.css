@@ -366,7 +366,8 @@
 }
 .ul-pdf[data-tool='select'] .ul-pdf-link {
   pointer-events: auto;
-  visibility: visible;
+  /* Not `visible`, which would show through an ancestor that is hidden. */
+  visibility: inherit;
 }
 .ul-pdf-link:hover {
   background: rgba(12, 112, 121, 0.14);

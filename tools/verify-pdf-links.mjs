@@ -52,11 +52,13 @@ async function makeLinkedPdf() {
   const uri = (value) => ({ A: { Type: 'Action', S: 'URI', URI: PDFString.of(value) } });
   const there = [pages[2].ref, 'XYZ', 0, TARGET_Y, null];
 
-  /* A page outside the tree, whose parents are each other's. */
-  const [one, two] = [context.nextRef(), context.nextRef()];
-  context.assign(one, context.obj({ Type: 'Pages', Parent: two, Kids: [], Count: 0 }));
-  context.assign(two, context.obj({ Type: 'Pages', Parent: one, Kids: [one], Count: 0 }));
-  const lost = context.register(context.obj({ Type: 'Page', Parent: one, MediaBox: [0, 0, 10, 10] }));
+  /* A page outside the tree, whose parents are each other's. Each is listed among
+     the other's children: pdf.js gives up at once on a child its parent does not
+     know, and then there is no circle to run in. */
+  const [one, two, lost] = [context.nextRef(), context.nextRef(), context.nextRef()];
+  context.assign(one, context.obj({ Type: 'Pages', Parent: two, Kids: [lost, two], Count: 1 }));
+  context.assign(two, context.obj({ Type: 'Pages', Parent: one, Kids: [one], Count: 1 }));
+  context.assign(lost, context.obj({ Type: 'Page', Parent: one, MediaBox: [0, 0, 10, 10] }));
 
   const links = [
     ['secure', 500, uri(HTTPS)],

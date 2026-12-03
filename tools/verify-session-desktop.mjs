@@ -82,6 +82,15 @@ try {
   check('a first start offers nothing to restore', (await restoreButton(page).count()) === 0);
 
   await openFromOutside(page, [workspace]);
+  /* The folder is let in before the page has opened it, and the page writes its
+     own session 400 ms after that — over the one below, if that came first. */
+  const written = await until(() =>
+    page.evaluate(
+      () => (JSON.parse(localStorage.getItem('uleditor.settings') ?? '{}')['session.workspace']?.roots ?? []).length === 1,
+    ),
+  );
+  check('the program wrote the folder into its session', written);
+  await page.waitForTimeout(800);
   await page.evaluate(
     ([dir, file]) => {
       const key = 'uleditor.settings';
