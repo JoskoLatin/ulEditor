@@ -2520,20 +2520,32 @@ pub fn run() {
                     let _ = window.emit("ul://close-requested", ());
                 }
             }
-        })
-        /* A drop onto the window is a gesture the operating system drew: the
-        paths are granted here, in Rust, and the page is told to open them
-        only then (ADR 0005) — it no longer adopts what it is handed by the
-        drop itself, which code in the webview could fake. */
-        .on_webview_event(|webview, event| {
-            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+            /* A drop onto the window is a gesture the operating system drew: the
+            paths are granted here, in Rust, and the page is told to open them
+            only then (ADR 0005) — it no longer adopts what it is handed by the
+            drop itself, which code in the webview could fake.
+
+            An event of the **window**, not of the webview: the runtime sends
+            `WebviewEvent::DragDrop` only for a webview added beside another,
+            and for a window's own it makes a window event of it. Listened for
+            as the former, a drop opened nothing from 2026-10-06 on, and nothing
+            said so — `tools/verify-desktop-drop.mjs` drags a real file.
+
+            **Windows only.** There the paths come from a file drop (`CF_HDROP`),
+            which a page cannot put on a drag of its own. On Linux they are read
+            from a list of addresses that it can: a page that had the person drag
+            something inside the window would be handed whatever it named. Until
+            a drag that began in our own window is told apart there, and macOS
+            has been looked at, a drop grants nothing on either (card 717). */
+            #[cfg(windows)]
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
                 use tauri::Emitter;
-                grant_gestures(&webview.state::<AppState>(), paths);
+                grant_gestures(&window.state::<AppState>(), paths);
                 let list: Vec<String> = paths
                     .iter()
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect();
-                let _ = webview.app_handle().emit("uleditor://open-paths", list);
+                let _ = window.app_handle().emit("uleditor://open-paths", list);
             }
         })
         .on_page_load(|webview, payload| {
