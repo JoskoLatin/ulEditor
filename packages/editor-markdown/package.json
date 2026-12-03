@@ -24,7 +24,7 @@
     "@uleditor/i18n": "workspace:*",
     "@uleditor/plugin-sdk": "workspace:*",
     "@uleditor/reader-core": "workspace:*",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.4.18",
     "markdown-it": "^14.3.3",
     "mermaid": "^11.17.2"
   },
