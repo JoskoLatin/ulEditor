@@ -117,7 +117,7 @@ export function createShell(): Shell {
           .catch((err: unknown) => notify.show('error', String(err)));
       }
     : (url: string) => {
-        window.open(url, '_blank', 'noopener');
+        window.open(url, '_blank', 'noopener,noreferrer');
       };
 
   return {

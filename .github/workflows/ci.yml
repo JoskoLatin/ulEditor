@@ -207,6 +207,9 @@ jobs:
           # WebGL context that will not start on a runner is worth telling apart
           # from an editor that will not mount.
           node tools/verify-viewers.mjs --url http://localhost:5273
+          # A link in a PDF is an annotation and not paint: without a layer of our
+          # own it is a picture of a link, and that is how it was reported.
+          node tools/verify-pdf-links.mjs --url http://localhost:5273
           # Diagrams in Markdown, where the claim worth checking is as much about
           # what is not fetched: mermaid is two thirds of a megabyte gzipped, and
           # a document without a fence must not pay for it. The network is

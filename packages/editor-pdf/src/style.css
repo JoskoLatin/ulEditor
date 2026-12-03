@@ -346,6 +346,36 @@
 
 /* The annotation layer captures the pointer only while a tool is active —
    otherwise it would block selecting the text beneath it. */
+/* Only with the pointer that reads. With any other tool a click belongs to the
+   tool, and a link under it would carry the person away from their work. */
+.ul-pdf-links {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.ul-pdf-link {
+  position: absolute;
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: none;
+  cursor: pointer;
+  /* Hidden and not only deaf to the pointer: the keyboard would still reach it. */
+  visibility: hidden;
+}
+.ul-pdf[data-tool='select'] .ul-pdf-link {
+  pointer-events: auto;
+  visibility: visible;
+}
+.ul-pdf-link:hover {
+  background: rgba(12, 112, 121, 0.14);
+}
+.ul-pdf-link:focus-visible {
+  outline: 2px solid #0c7079;
+  outline-offset: 1px;
+}
+
 .ul-pdf-annots {
   position: absolute;
   inset: 0;

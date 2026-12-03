@@ -201,7 +201,8 @@ function rectFrom(raw: number[] | undefined): Rect | null {
  *
  * The supported types are the ones we write ourselves; the rest (links, forms,
  * signatures) are deliberately skipped — they stay untouched in the file, because
- * saving adds only new annotations and leaves existing ones alone.
+ * saving adds only new annotations and leaves existing ones alone. Links are read
+ * on their own, by `links.ts`.
  */
 export function importAnnotations(raw: unknown[], page: number): Annotation[] {
   const out: Annotation[] = [];

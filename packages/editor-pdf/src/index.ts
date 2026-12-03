@@ -51,6 +51,7 @@ import {
 } from './annotations.js';
 import { ensureWebFont, fetchDisplayFont, loadFontBytes, screenHasFont } from './fonts.js';
 import { icon } from './icons.js';
+import { describeUrl, linksFrom, opensOutside, pointOf, type Destination, type PdfLink } from './links.js';
 import { fallbackWarning, findEditableLine, type EditableLine } from './edit.js';
 import { applyRetype, changedSpan, unwritable } from './retype.js';
 import { previewRedaction, type Redaction } from './redact.js';
@@ -158,6 +159,7 @@ interface PageView {
   canvas: HTMLCanvasElement;
   textEl: HTMLElement;
   hitsEl: HTMLElement;
+  linkEl: HTMLElement;
   annotEl: HTMLElement;
   page: PDFPageProxy;
   baseWidth: number;
@@ -167,6 +169,8 @@ interface PageView {
   boxes: TextItemBox[] | null;
   text: string | null;
   imported: boolean;
+  /** What the page leads to — read once, with the annotations. */
+  links: PdfLink[];
 }
 
 interface Snapshot {
@@ -742,10 +746,30 @@ class PdfEditor implements EditorInstance {
       textEl.className = 'ul-pdf-text';
       const hitsEl = document.createElement('div');
       hitsEl.className = 'ul-pdf-hits';
+      /* Over the text, so a click reaches the link, and under the annotations, so
+         a note placed on a link can still be opened. */
+      const linkEl = document.createElement('div');
+      linkEl.className = 'ul-pdf-links';
+      /* A press that moved is somebody marking text, and the second click of a
+         double one would open the same address again. Caught on the way down, so
+         neither the link nor the shell above it ever hears of the click. */
+      let pressed = { x: 0, y: 0 };
+      linkEl.addEventListener('pointerdown', (e) => (pressed = { x: e.clientX, y: e.clientY }));
+      linkEl.addEventListener(
+        'click',
+        (e) => {
+          // A click from the keyboard has no press behind it, and counts none.
+          const moved = e.detail > 0 && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) > 4;
+          if (!moved && e.detail < 2) return;
+          e.preventDefault();
+          e.stopPropagation();
+        },
+        { capture: true },
+      );
       const annotEl = document.createElement('div');
       annotEl.className = 'ul-pdf-annots';
 
-      el.append(canvas, textEl, hitsEl, annotEl);
+      el.append(canvas, textEl, hitsEl, linkEl, annotEl);
       this.#scroll?.appendChild(el);
 
       const view: PageView = {
@@ -756,6 +780,7 @@ class PdfEditor implements EditorInstance {
         canvas,
         textEl,
         hitsEl,
+        linkEl,
         annotEl,
         page,
         baseWidth: viewport.width,
@@ -765,6 +790,7 @@ class PdfEditor implements EditorInstance {
         boxes: null,
         text: null,
         imported: false,
+        links: [],
       };
 
       annotEl.addEventListener('pointerdown', (e) => this.#onPointerDown(e, view));
@@ -1321,6 +1347,7 @@ class PdfEditor implements EditorInstance {
 
       await this.#buildTextLayer(view);
       await this.#importPageAnnotations(view);
+      this.#renderLinks(view);
       this.#renderAnnotations(view);
 
       view.rendered = true;
@@ -1377,13 +1404,19 @@ class PdfEditor implements EditorInstance {
 
     view.textEl.replaceChildren(fragment);
 
-    const spans = view.textEl.children;
-    for (let i = 0; i < spans.length; i++) {
-      const span = spans[i] as HTMLElement;
+    /*
+     * Every width is read before the first one is written. Read and written in
+     * turn, each reading made the browser lay the page out again: on a page of a
+     * few thousand pieces the window stood still for up to three seconds, which
+     * was reported as the document loading.
+     */
+    const spans = Array.from(view.textEl.children) as HTMLElement[];
+    const widths = spans.map((span) => span.getBoundingClientRect().width);
+    spans.forEach((span, i) => {
       const target = Number(span.dataset.width);
-      const actual = span.getBoundingClientRect().width;
+      const actual = widths[i]!;
       if (target > 0 && actual > 0) span.style.transform = `scaleX(${target / actual})`;
-    }
+    });
 
     view.boxes = boxes;
     view.text = text;
@@ -1395,6 +1428,7 @@ class PdfEditor implements EditorInstance {
 
     try {
       const raw = await view.page.getAnnotations();
+      view.links = linksFrom(raw as unknown[]);
       const imported = importAnnotations(raw as unknown[], view.source);
       for (const annotation of imported) this.#originals.set(annotation.id, annotation);
       const shown = imported.filter((a) => !this.#dropped.has(a.id));
@@ -1412,6 +1446,99 @@ class PdfEditor implements EditorInstance {
     } catch (err) {
       console.warn(`[uleditor] annotations for page ${view.source} failed to load`, err);
     }
+  }
+
+  /* ── links ─────────────────────────────────────────────────────────── */
+
+  #renderLinks(view: PageView): void {
+    const viewport = this.#viewportFor(view);
+    const fragment = document.createDocumentFragment();
+
+    for (const link of view.links) {
+      const { url, dest } = link;
+      let el: HTMLElement;
+      if (url && opensOutside(url)) {
+        /* A plain link: the shell takes the click and sends it to the browser,
+           as it does for a link in any other document (`routeExternalLinks`). */
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.rel = 'noopener noreferrer';
+        anchor.draggable = false;
+        el = anchor;
+      } else {
+        el = document.createElement('button');
+        el.addEventListener('click', () => {
+          // Kept, the focus would make the next press of the space bar this click again.
+          el.blur();
+          if (url) {
+            /* Said, rather than a click that does nothing: the address is what
+               the person needs if they want to go there anyway. */
+            this.host.notify.show(
+              'info',
+              t('This link is not opened: only plain https addresses are. It leads to {url}', { url: describeUrl(url) }),
+            );
+          } else if (dest) void this.#followDestination(dest);
+        });
+      }
+      el.className = 'ul-pdf-link';
+      const label = url ? (opensOutside(url) ? url : describeUrl(url)) : t('Go to this place in the document');
+      el.title = label;
+      el.setAttribute('aria-label', label);
+
+      const box = rectToCss(viewport, link.rect);
+      el.style.left = `${box.left}px`;
+      el.style.top = `${box.top}px`;
+      el.style.width = `${box.width}px`;
+      el.style.height = `${box.height}px`;
+      fragment.appendChild(el);
+    }
+
+    view.linkEl.replaceChildren(fragment);
+  }
+
+  /**
+   * The place a destination names, its source page 1-based; null where it names none.
+   *
+   * The page is looked for among the pages already open, and the worker is not
+   * asked. `getPageIndex` walks the file's page tree upwards with nothing to stop
+   * it: a destination naming a page whose parents lead round in a circle kept the
+   * worker at it for good, and a minute and a half later the window was gone, with
+   * the unsaved work of every other tab (found by the independent review).
+   */
+  async #resolveDestination(dest: Destination | null): Promise<{ source: number; dest: unknown[] } | null> {
+    try {
+      const resolved = typeof dest === 'string' ? await this.pdf.getDestination(dest) : dest;
+      const ref: unknown = Array.isArray(resolved) ? resolved[0] : null;
+      if (!resolved) return null;
+      // Some writers put the page's index there instead of a reference to it.
+      if (typeof ref === 'number') {
+        return this.#pages.some((v) => v.source === ref + 1) ? { source: ref + 1, dest: resolved } : null;
+      }
+      if (!ref || typeof ref !== 'object') return null;
+      const { num, gen } = ref as { num?: number; gen?: number };
+      const view = this.#pages.find((v) => v.page.ref?.num === num && v.page.ref?.gen === gen);
+      return view ? { source: view.source, dest: resolved } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async #followDestination(dest: Destination): Promise<void> {
+    const target = await this.#resolveDestination(dest);
+    // By the source page: the plan may have moved it, or taken it out.
+    const view = target && this.#visiblePages().find((v) => v.source === target.source);
+    if (!target || !view || !this.#scroll) {
+      this.host.notify.show('info', t('The place this link leads to is not in the document.'));
+      return;
+    }
+    const point = pointOf(target.dest);
+    const y = point ? Number(this.#viewportFor(view).convertToViewportPoint(point.x, point.y)[1]) : 0;
+    const within = Math.min(view.el.offsetHeight, Math.max(0, y));
+    /* Measured on the screen: `offsetTop` counts from the editor, toolbar and
+       all, and the line asked for would end up under its edge. */
+    const pageTop =
+      view.el.getBoundingClientRect().top - this.#scroll.getBoundingClientRect().top + this.#scroll.scrollTop;
+    this.#scroll.scrollTo({ top: pageTop + within - 20, behavior: 'smooth' });
   }
 
   /* ── sloj anotacija ────────────────────────────────────────────────── */
@@ -3056,23 +3183,12 @@ class PdfEditor implements EditorInstance {
       items?: RawItem[];
     }
 
-    const pageOf = async (dest: string | unknown[] | null): Promise<number | null> => {
-      try {
-        const resolved = typeof dest === 'string' ? await this.pdf.getDestination(dest) : dest;
-        const ref = Array.isArray(resolved) ? resolved[0] : null;
-        if (!ref || typeof ref !== 'object') return null;
-        return (await this.pdf.getPageIndex(ref as Parameters<PDFDocumentProxy['getPageIndex']>[0])) + 1;
-      } catch {
-        return null;
-      }
-    };
-
     const walk = async (nodes: RawItem[], depth: number): Promise<void> => {
       for (const node of nodes) {
         if (items.length >= 500) return;
         const id = `dest-${items.length}`;
         items.push({ id, label: node.title || t('Untitled'), depth: Math.min(depth, 3) });
-        targets.set(id, (await pageOf(node.dest)) ?? 1);
+        targets.set(id, (await this.#resolveDestination(node.dest))?.source ?? 1);
         if (node.items?.length) await walk(node.items, depth + 1);
       }
     };
