@@ -49,7 +49,15 @@ await writeFile(fileA, '# Prvi\n');
 await writeFile(fileB, '# Drugi\n');
 
 const tabNames = (page) => page.locator('.tab .name').allInnerTexts();
-const treeRows = (page) => page.locator('.tree-row').count();
+/* The panel is shut at a start, and the tree is drawn only in an open one: without
+   opening it, "no folders" would be true of any tree at all. */
+const treeRows = async (page) => {
+  if ((await page.locator('.sidebar').count()) === 0) {
+    await page.locator('.activitybar [title^="Explorer"]').click();
+    await page.waitForSelector('.sidebar', { timeout: 5_000 });
+  }
+  return page.locator('.tree-row').count();
+};
 const restoreButton = (page) => page.locator('.welcome-restore');
 
 /** File › Exit, the way a person leaves; then waits for the process to end. */

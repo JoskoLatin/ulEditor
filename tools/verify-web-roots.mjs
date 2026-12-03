@@ -93,6 +93,12 @@ const load = async (page) => {
   await page.reload();
   await page.waitForSelector('.shell', { timeout: 30_000 });
   await page.waitForTimeout(800);
+  /* The panel is shut at a start, and the tree is drawn only in an open one:
+     without this every "does not come back" below would pass by itself. */
+  if ((await page.locator('.sidebar').count()) === 0) {
+    await page.locator('.activitybar [title^="Explorer"]').click();
+    await page.waitForSelector('.sidebar', { timeout: 5_000 });
+  }
 };
 
 try {

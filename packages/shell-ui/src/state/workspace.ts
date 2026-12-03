@@ -10,6 +10,7 @@
 import { create } from 'zustand';
 import type { DocumentHandle, EditorInstance, FormatId, Uri } from '@uleditor/plugin-sdk';
 import { isTauri } from '../host/tauri-fs.js';
+import { isNarrow } from '../shell/narrow.js';
 import type { DocumentScope } from '../host/document-scope.js';
 
 export interface TreeNode {
@@ -220,7 +221,10 @@ export const useWorkspace = create<WorkspaceState>((set) => ({
   focused: 'left',
   splitRatio: 0.5,
 
-  sidebarVisible: true,
+  /* Shut on a wide screen: the window starts as room for the document, and the
+     bar along the edge opens a panel in one click — as opening a folder does by
+     itself. On a narrow one the panel is the way in, so there it stays open. */
+  sidebarVisible: isNarrow(),
   sidebarWidth: SIDEBAR_WIDTH,
   sidebarView: defaultSidebarView(),
   paletteOpen: false,

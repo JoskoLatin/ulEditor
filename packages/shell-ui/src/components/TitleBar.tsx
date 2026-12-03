@@ -6,12 +6,14 @@ import { t } from '@uleditor/i18n';
 import { useShell } from '../shell/context.js';
 import { saveActive } from '../shell/actions.js';
 import { requestExit } from '../shell/lifecycle.js';
+import { canRead, toggleReading } from '../shell/reading.js';
 import { MenuBar } from './MenuBar.js';
 import { formatLabel } from '../shell/formats.js';
 import { visibleViews } from '../shell/views.js';
 import { activeInstance, selectActiveTabId, useWorkspace } from '../state/workspace.js';
 import {
   IconCommand,
+  IconReading,
   IconRedo,
   IconMaximise,
   IconMinimise,
@@ -241,6 +243,22 @@ export function TitleBar() {
       </div>
 
       <div className="titlebar-right" data-tauri-drag-region>
+        {/*
+          Reading mode was only a row in the menu and a shortcut, which is to say
+          it was there for whoever already knew about it. The word stands beside
+          the picture for the same reason. Out of reach rather than gone where a
+          format has no reading mode, like undo and redo.
+        */}
+        <button
+          className="chrome-btn read-btn desktop-only"
+          onClick={() => toggleReading(shell)}
+          disabled={!active || !canRead()}
+          title={t('Reading mode (Ctrl+Shift+R)')}
+        >
+          <IconReading size={16} />
+          {t('Read')}
+        </button>
+
         <button
           className="chrome-btn"
           onClick={() => setPaletteOpen(true)}

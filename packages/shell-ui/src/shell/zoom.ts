@@ -107,11 +107,17 @@ export function restoreZoom(shell: Shell): void {
  * The listener has to be non-passive, because preventing the default is the only
  * thing that stops the webview from zooming on its own on top of ours — two
  * zooms on one gesture, one of them not remembered anywhere.
+ *
+ * A gesture an editor has already answered is not ours. The PDF, the picture and
+ * the drawing zoom themselves on Ctrl and the wheel and prevent the default, but
+ * the event still bubbles up to here — and the whole window used to grow along
+ * with the page.
  */
 export function watchZoomGesture(shell: Shell): () => void {
   if (!canZoom(shell)) return () => {};
 
   const onWheel = (event: WheelEvent) => {
+    if (event.defaultPrevented) return;
     if (!event.ctrlKey && !event.metaKey) return;
     event.preventDefault();
     if (event.deltaY === 0) return;

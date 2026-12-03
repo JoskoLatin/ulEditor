@@ -67,6 +67,7 @@ try {
   await mkdir(SHOTS, { recursive: true });
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.shell', { timeout: 15000 });
+  check('with nothing open the reading button is out of reach', await page.locator('.titlebar .read-btn').isDisabled());
 
   /* ── the e-book ────────────────────────────────────────────────────── */
 
@@ -110,6 +111,12 @@ try {
 
   /* ── the reading room ──────────────────────────────────────────────── */
 
+  await page.locator('.titlebar .read-btn').click();
+  await page.waitForSelector('.reader', { timeout: 10000 });
+  check('reading mode opens from its button in the title bar', true);
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.reader', { state: 'detached', timeout: 10000 });
+
   await page.keyboard.press('Control+Shift+R');
   await page.waitForSelector('.reader', { timeout: 10000 });
   check('reading mode opens from the keyboard', true);
@@ -134,6 +141,7 @@ try {
     dock !== null && dock.x + dock.width > viewport.width - 40 && dock.y + dock.height > viewport.height - 40,
     dock ? `${Math.round(dock.x)},${Math.round(dock.y)} ${Math.round(dock.width)}×${Math.round(dock.height)}` : 'none',
   );
+  check('the side panel is shut, as at a start', (await page.locator('.resizer').count()) === 0);
   const bookBox = await page.locator('.ul-book').boundingBox();
   check(
     'the text takes the whole height of the window',

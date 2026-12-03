@@ -108,6 +108,7 @@
     "verify:desktop-save": "node tools/verify-desktop-save.mjs",
     "verify:desktop-crash": "node tools/verify-desktop-crash.mjs",
     "verify:desktop-titlebar": "node tools/verify-desktop-titlebar.mjs",
+    "verify:desktop-zoom": "node tools/verify-desktop-zoom.mjs",
     "verify:archive-limits": "node tools/verify-archive-limits.mjs",
     "verify:archive-corpus": "node tools/verify-archive-corpus.mjs",
     "verify:npm-licenses": "node tools/verify-npm-licenses.mjs",

@@ -296,6 +296,17 @@ button {
   color: var(--ink-soft);
 }
 
+/* The way into the reading room, in the accent: the one button in the bar that
+   changes the whole window has to be found without being looked for. */
+.chrome-btn.read-btn:not(:disabled) {
+  background: var(--accent-wash);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.chrome-btn.read-btn:not(:disabled):hover {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
 .chrome-btn[data-active="true"] {
   background: var(--accent-wash);
   color: var(--accent-ink);
@@ -1639,6 +1650,11 @@ button.status-item:hover {
 
 .shell[data-reading="true"] .shell-body {
   grid-template-columns: minmax(0, 1fr);
+  /* With the side panel shut two empty divs stand in its place, and they are not
+     hidden with the rest: in a single column each took a row of its own and the
+     text began that much lower. The same trap as on a narrow screen. */
+  grid-template-rows: minmax(0, 1fr);
+  grid-auto-rows: 0;
 }
 
 /*
@@ -1647,6 +1663,7 @@ button.status-item:hover {
  */
 .shell[data-reading="true"] .main {
   position: relative;
+  grid-area: 1 / 1;
   /* How far a paged flow keeps its last line above the dock. */
   --reader-dock-clearance: 64px;
 }
@@ -1667,12 +1684,13 @@ button.status-item:hover {
   display: flex;
   gap: 2px;
   padding: 3px;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-strong);
   border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--chrome) 88%, transparent);
+  background: var(--chrome);
   box-shadow: var(--shadow-lg);
-  /* Present, but not competing with the text until it is reached for. */
-  opacity: 0.55;
+  /* Quieter than the text until it is reached for, and still plainly there: at
+     0.55 it was reported as not to be seen at all. */
+  opacity: 0.9;
   transition: opacity var(--dur) var(--ease);
 }
 
@@ -1718,10 +1736,6 @@ button.status-item:hover {
 @media (pointer: coarse), (max-width: 720px) {
   .shell[data-reading="true"] .main {
     --reader-dock-clearance: 78px;
-  }
-
-  .reader-dock {
-    opacity: 0.8;
   }
 
   .reader-dock-btn {

@@ -148,6 +148,16 @@ export const IconBook = (p: IconProps) => (
   </Svg>
 );
 
+/* Glasses, not the book: the book is the library in the bar along the edge, and
+   one picture must not mean two things on one screen. */
+export const IconReading = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="4.1" cy="9.6" r="2.6" />
+    <circle cx="11.9" cy="9.6" r="2.6" />
+    <path d="M6.7 9.1c.8-.6 1.8-.6 2.6 0M1.5 9.2l1.4-4.9M14.5 9.2l-1.4-4.9" />
+  </Svg>
+);
+
 export const IconList = (p: IconProps) => (
   <Svg {...p}>
     <path d="M6 4.5h8M6 8h8M6 11.5h8M2.6 4.5h.1M2.6 8h.1M2.6 11.5h.1" />

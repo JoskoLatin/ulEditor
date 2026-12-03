@@ -216,12 +216,18 @@ try {
   for (const [label, selector] of [
     ['title bar', '.titlebar'],
     ['activity bar', '.activitybar'],
-    ['side panel', '.sidebar'],
     ['status bar', '.statusbar'],
     ['welcome screen', '.welcome'],
   ]) {
     check(`${label} exists`, await page.locator(selector).isVisible());
   }
+
+  /* Shut at a start, and one click away. It stays open from here on: the checks
+     below ask what the panel does beside a document, and without it they would
+     be asking about nothing. */
+  check('the side panel is shut at a start', (await page.locator('.sidebar').count()) === 0);
+  await page.locator('.activitybar [title^="Explorer"]').click();
+  check('and the bar along the edge opens it', await page.locator('.sidebar').isVisible());
 
   /*
    * A welcome taller than the window has to be reachable. It was not: the

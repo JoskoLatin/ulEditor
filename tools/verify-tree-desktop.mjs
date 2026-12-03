@@ -59,7 +59,7 @@ await utimes(join(workspace, 'gamma.json'), new Date(now - 1 * day), new Date(no
 let session;
 
 try {
-  session = await startDesktop({ port: 9336 });
+  session = await startDesktop({ port: 9336, identifier: 'org.uleditor.app.check' });
   const { page } = session;
   check('attached to the running desktop application', true);
 

@@ -20,6 +20,7 @@ import { t } from '@uleditor/i18n';
 import { isHandheld, type Shell } from '../host/index.js';
 import { selectActiveTabId, useWorkspace, type GroupId } from '../state/workspace.js';
 import { addRoot, openRecentFolder, openUri } from './actions.js';
+import { isNarrow } from './narrow.js';
 
 const KEY = 'session.workspace';
 /** The last run's session, set aside at a start until it is restored or replaced. */
@@ -168,6 +169,11 @@ async function restoreFrom(shell: Shell, session: StoredSession): Promise<void> 
   if (right) useWorkspace.getState().activateTab(right.id);
   const active = byUri(session.active);
   if (active) useWorkspace.getState().activateTab(active.id);
+
+  /* Folders and no document: with the panel shut, as it is at a start, the
+     session would have come back with nothing on the screen to show for it. */
+  const { tabs, tree, setSidebarView } = useWorkspace.getState();
+  if (!isNarrow() && tabs.length === 0 && tree.length > 0) setSidebarView('explorer');
 }
 
 /**
