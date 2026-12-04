@@ -282,6 +282,11 @@ try {
       rows: thousand.map((r) => text(`A${r}`, 'x')),
       links: Array.from({ length: 4000 }, (_, i) => `<hyperlink ref="A${(i % 1000) + 1}" location="${'a'.repeat(16_500)}${10_000 + i}"/>`).join(''),
     },
+    'twenty thousand links down a column the sheet does not have': {
+      still: true,
+      rows: [text('A1', 'x'), `</row><row r="1048576">${text('A1048576', 'x')}`],
+      links: '<hyperlink ref="XFD1:XFD1048576" location="A1"/>'.repeat(20_000),
+    },
     'one long formula for a hundred thousand cells': {
       rows: [`<c r="A1" t="str"><f t="array" ref="A1:CV1000">HYPERLINK("${'a'.repeat(100_000)}</f><v>x</v></c>`],
       links: '',

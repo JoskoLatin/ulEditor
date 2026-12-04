@@ -122,8 +122,11 @@ export function readLinks(
     // Only where the sheet has cells: a link over a whole column is mostly over nothing.
     const bottom = Math.min(Math.max(from.row, to.row), sheet.rows - 1);
     const right = Math.min(Math.max(from.col, to.col), sheet.cols - 1);
+    const left = Math.min(from.col, to.col);
+    // Past the last column there is nothing to count, and a million rows to go through for it.
+    if (left > right) continue;
     for (let row = Math.min(from.row, to.row); row <= bottom; row++) {
-      for (let col = Math.min(from.col, to.col); col <= right; col++) {
+      for (let col = left; col <= right; col++) {
         if (budget.links-- <= 0) return links;
         const key = `${row},${col}`;
         if (!links.has(key)) links.set(key, link);
