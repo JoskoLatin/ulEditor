@@ -103,6 +103,7 @@
     "verify:desktop-close": "node tools/verify-desktop-close.mjs",
     "verify:desktop-pdf-notes": "node tools/verify-desktop-pdf-notes.mjs",
     "verify:desktop-links": "node tools/verify-desktop-links.mjs",
+    "verify:desktop-link-click": "node tools/verify-desktop-link-click.mjs",
     "verify:desktop-consent": "node tools/verify-desktop-consent.mjs",
     "verify:desktop-egress": "node tools/verify-desktop-egress.mjs",
     "verify:desktop-editing": "node tools/verify-desktop-editing.mjs",

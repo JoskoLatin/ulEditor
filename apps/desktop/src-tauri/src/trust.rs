@@ -243,7 +243,8 @@ const OWN_LINKS: [&str; 3] = [
 pub(crate) enum Link {
     /// One of `OWN_LINKS`, opened without asking.
     Own(tauri::Url),
-    /// Any other web address, asked about first (`link_question`).
+    /// Any other web address: opened for a person at the window (`by_hand`),
+    /// asked about otherwise (`link_question`).
     Other(tauri::Url),
 }
 
@@ -522,6 +523,76 @@ pub(crate) struct Links {
     nos: u32,
     last_no: Option<Instant>,
     last_own: Option<Instant>,
+    last_by_hand: Option<(Instant, String)>,
+}
+
+/// What becomes of a link before any question (`Links::by_hand`).
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) enum ByHand {
+    /// Somebody at the window clicked it: it opens.
+    Open,
+    /// It opened a moment ago: nothing more happens.
+    Again,
+    /// Nothing says a person asked for it: the person is asked.
+    Ask,
+}
+
+/// How long ago the machine was last touched — a key, a button or the pointer —
+/// or `None` where that is not known, which is everywhere but Windows.
+#[cfg(windows)]
+pub(crate) fn since_last_input() -> Option<Duration> {
+    #[repr(C)]
+    struct LastInputInfo {
+        size: u32,
+        time: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    let mut info = LastInputInfo {
+        size: std::mem::size_of::<LastInputInfo>() as u32,
+        time: 0,
+    };
+    // SAFETY: the structure is the one the function fills, with its size in it.
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return None;
+    }
+    // SAFETY: takes nothing and cannot fail.
+    let now = unsafe { GetTickCount() };
+    // Both count milliseconds and start again from nought every 49 days.
+    Some(Duration::from_millis(u64::from(
+        now.wrapping_sub(info.time),
+    )))
+}
+
+/// Whether `window`, the program's main one, is the window in front.
+///
+/// Asked of Windows and not of Tauri: its `is_focused` is about the frame's own
+/// focus, which a click into the web page takes away, and with it a real click
+/// was still asked about (`tools/verify-desktop-link-click.mjs`). And that window
+/// and no other of the program's: a question on the screen is one of those, and
+/// reaching for its "Not now" is not a click on a link.
+#[cfg(windows)]
+pub(crate) fn in_front(window: isize) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut std::ffi::c_void;
+    }
+    // SAFETY: takes nothing; null when no window is in front.
+    let front = unsafe { GetForegroundWindow() };
+    !front.is_null() && front as isize == window
+}
+
+#[cfg(not(windows))]
+#[cfg_attr(mobile, allow(dead_code))]
+pub(crate) fn since_last_input() -> Option<Duration> {
+    None
 }
 
 #[cfg_attr(mobile, allow(dead_code))]
@@ -529,6 +600,7 @@ impl Links {
     const QUIET_AFTER_NO: Duration = Duration::from_secs(30);
     const MOST_NOS: u32 = 3;
     const OWN_EVERY: Duration = Duration::from_secs(1);
+    const BY_HAND_WITHIN: Duration = Duration::from_secs(1);
 
     /// Whether the page may ask about a link at `now`.
     pub(crate) fn may_ask(&self, now: Instant) -> bool {
@@ -543,6 +615,43 @@ impl Links {
     pub(crate) fn declined(&mut self, now: Instant) {
         self.nos += 1;
         self.last_no = Some(now);
+    }
+
+    /// What becomes of a link asked for at `now`, before any question.
+    ///
+    /// A click in a document is followed at once (Čovik, 2026-12-04). What the
+    /// core can tell of a click is this much: the window is the one in front,
+    /// and the machine was touched within the last second. Script in the page
+    /// asking by itself, with nobody there or somebody at another program, is
+    /// still asked about, and so is another link within a second. Script that
+    /// waits for the person to touch something is not told apart: that is what
+    /// was given up for it (ADR 0005).
+    ///
+    /// Not while the page is held back after a no. Somebody who has just refused
+    /// is moving the mouse, and that is no yes.
+    pub(crate) fn by_hand(
+        &mut self,
+        now: Instant,
+        url: &str,
+        in_front: bool,
+        since_input: Option<Duration>,
+    ) -> ByHand {
+        let touched = since_input.is_some_and(|age| age <= Self::BY_HAND_WITHIN);
+        if !in_front || !touched || !self.may_ask(now) {
+            return ByHand::Ask;
+        }
+        if let Some((at, last)) = &self.last_by_hand {
+            if now.saturating_duration_since(*at) < Self::BY_HAND_WITHIN {
+                // The second half of a double click, and not a second link.
+                return if last == url {
+                    ByHand::Again
+                } else {
+                    ByHand::Ask
+                };
+            }
+        }
+        self.last_by_hand = Some((now, url.to_owned()));
+        ByHand::Open
     }
 
     /// Whether one of the program's own links may open at `now` — and if so,
@@ -953,6 +1062,50 @@ mod tests {
         assert!(links.may_open_own(start));
         assert!(!links.may_open_own(start + Duration::from_millis(999)));
         assert!(links.may_open_own(start + Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn a_link_opens_at_once_only_for_somebody_at_the_window() {
+        let start = Instant::now();
+        let just_now = Some(Duration::from_millis(40));
+        let (one, two) = ("https://example.com/", "https://example.org/");
+        let mut links = Links::default();
+        // Nobody there, somebody at another program, or no way to know.
+        let long_ago = Some(Duration::from_millis(1001));
+        assert_eq!(links.by_hand(start, one, true, long_ago), ByHand::Ask);
+        assert_eq!(links.by_hand(start, one, false, just_now), ByHand::Ask);
+        assert_eq!(links.by_hand(start, one, true, None), ByHand::Ask);
+        // None of those counted as the link that opened.
+        assert_eq!(links.by_hand(start, one, true, just_now), ByHand::Open);
+        // A double click is one link; another one so soon is not a click.
+        let soon = start + Duration::from_millis(999);
+        assert_eq!(links.by_hand(soon, one, true, just_now), ByHand::Again);
+        assert_eq!(links.by_hand(soon, two, true, just_now), ByHand::Ask);
+        let later = start + Duration::from_millis(1000);
+        assert_eq!(links.by_hand(later, two, true, just_now), ByHand::Open);
+    }
+
+    #[test]
+    fn a_no_holds_for_a_link_by_hand_as_well() {
+        let start = Instant::now();
+        let just_now = Some(Duration::from_millis(40));
+        let url = "https://example.com/";
+        let mut links = Links::default();
+        links.declined(start);
+        let soon = start + Duration::from_secs(29);
+        assert_eq!(links.by_hand(soon, url, true, just_now), ByHand::Ask);
+        let later = start + Duration::from_secs(30);
+        assert_eq!(links.by_hand(later, url, true, just_now), ByHand::Open);
+        links.declined(later);
+        links.declined(later);
+        let much_later = later + Duration::from_secs(3600);
+        assert_eq!(links.by_hand(much_later, url, true, just_now), ByHand::Ask);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_says_when_it_was_last_touched() {
+        assert!(since_last_input().is_some());
     }
 
     #[test]

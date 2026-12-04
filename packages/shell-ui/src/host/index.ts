@@ -106,9 +106,9 @@ export function createShell(): Shell {
   const notify = new Notifications();
 
   /* Desktop goes through Rust: the webview opens no window of its own, and a
-     link belongs in the person's browser anyway. Rust asks the
-     person first about any link but the program's own (ADR 0005), in the
-     language the interface is in — and says why when it will not, after a
+     link belongs in the person's browser anyway. Rust opens one
+     somebody at the window has just clicked, and the program's own, and asks
+     about any other (ADR 0005), in the language the interface is in — and says why when it will not, after a
      link was refused. */
   const openExternal = desktop
     ? (url: string) => {

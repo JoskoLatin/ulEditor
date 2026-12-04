@@ -582,17 +582,18 @@ fn offered_type(offered: &str) -> Option<(String, String)> {
 
 /// Opens a web link in the system browser, and says whether it did.
 ///
-/// Only `https://` (`trust::link`). And only after asking, unless the link is
-/// one of the program's own: the command is callable from the page, an
-/// address is a message to the site it names, and script in the page could
-/// write into one whatever it had read — the browser would carry it out of
-/// the program with no gesture at all (found by the independent review of
-/// ADR 0005). The person clicking a link in a document, or asking for a search
-/// for a font the screen does not have, answers the question; script cannot.
+/// Only `https://` (`trust::link`). At once when it is one of the program's own,
+/// or when somebody at the window has just touched the mouse or the keyboard
+/// (`trust::Links::by_hand`); after asking otherwise. The command is callable
+/// from the page, and an address is a message to the site it names: script in
+/// the page could write into one whatever it had read, and the browser would
+/// carry it out of the program (found by the independent review of ADR 0005).
+/// What the by-hand rule leaves of that is written there.
 ///
 /// Not queued: a link asked for while any of the core's questions is open is
-/// not opened, so a page cannot stack dialogs up behind each other. After a no
-/// the page is kept from asking for a while, and after a few not again this
+/// not opened, by hand or not, so a page cannot stack dialogs up behind each
+/// other, nor take the way to a "Not now" for a click. After a no the page is
+/// kept from opening and from asking for a while, and after a few not again this
 /// session (`trust::Links`).
 #[cfg(desktop)]
 #[tauri::command]
@@ -615,16 +616,23 @@ async fn open_external(
             let Ok(_asking) = questions.0.try_lock() else {
                 return Ok(false);
             };
-            if !links().may_ask(std::time::Instant::now()) {
-                return Err(VfsError::Unsupported(trust::links_paused(
-                    ui_language.as_deref(),
-                )));
-            }
-            let asked = trust::link_question(ui_language.as_deref(), &url);
-            let answer = ask(&app, &asked, tauri_plugin_dialog::MessageDialogKind::Info).await;
-            if answer != trust::Answer::Trust {
-                links().declined(std::time::Instant::now());
-                return Ok(false);
+            match by_hand(&app, &state, url.as_str()) {
+                trust::ByHand::Open => {}
+                trust::ByHand::Again => return Ok(false),
+                trust::ByHand::Ask => {
+                    if !links().may_ask(std::time::Instant::now()) {
+                        return Err(VfsError::Unsupported(trust::links_paused(
+                            ui_language.as_deref(),
+                        )));
+                    }
+                    let asked = trust::link_question(ui_language.as_deref(), &url);
+                    let answer =
+                        ask(&app, &asked, tauri_plugin_dialog::MessageDialogKind::Info).await;
+                    if answer != trust::Answer::Trust {
+                        links().declined(std::time::Instant::now());
+                        return Ok(false);
+                    }
+                }
             }
             url
         }
@@ -656,6 +664,40 @@ async fn open_external(
     let spawned = std::process::Command::new("xdg-open").arg(url).spawn();
 
     spawned.map(|_| true).map_err(VfsError::from)
+}
+
+/// What becomes of a link asked for now, before any question.
+///
+/// Under a check the person is always asked, or a check about the question would
+/// depend on whether somebody happened to be using the machine: a debug build on
+/// a scratch profile, unless `UL_LINKS_BY_HAND` says the check brings its own hand.
+#[cfg(desktop)]
+fn by_hand(app: &tauri::AppHandle, state: &AppState, url: &str) -> trust::ByHand {
+    if crash::scratch_profile().is_some() && std::env::var_os("UL_LINKS_BY_HAND").is_none() {
+        return trust::ByHand::Ask;
+    }
+    /* Where the core cannot tell when the machine was touched, it cannot tell
+    which window is in front either, and every link is asked about. */
+    #[cfg(windows)]
+    let in_front = app
+        .get_webview_window("main")
+        .and_then(|window| window.hwnd().ok())
+        .is_some_and(|window| trust::in_front(window.0 as isize));
+    #[cfg(not(windows))]
+    let in_front = {
+        let _ = app;
+        false
+    };
+    state
+        .links
+        .lock()
+        .expect("the link lock is poisoned")
+        .by_hand(
+            std::time::Instant::now(),
+            url,
+            in_front,
+            trust::since_last_input(),
+        )
 }
 
 /// On a phone the browser is reached through an Intent, which needs the plugin

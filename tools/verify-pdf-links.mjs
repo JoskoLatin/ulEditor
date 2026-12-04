@@ -9,7 +9,7 @@
  *
  * `window.open`, which is how the browser build opens a link, is replaced by a
  * list, so nothing leaves the machine. On the desktop a click on any `https` link
- * ends in the question Rust asks, which `verify-desktop-links.mjs` is about.
+ * goes through Rust, which `verify-desktop-links.mjs` is about.
  *
  * The rest is what the independent review made of it: a name in front of the
  * host, a link the file hides, an address too long to be one, text marked across

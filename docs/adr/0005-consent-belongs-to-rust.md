@@ -278,3 +278,36 @@ start — grants and remembers nothing.
   `--no-proxy-server`), a crash of the renderer can send a dump to Microsoft
   through Windows' own reporting, and `localhost` stays reachable on an
   installed copy — a connection to a local port, which leaves no machine.
+
+## A clicked link opens at once (2026-12-04)
+
+Links in a PDF became clickable, and with them the question of "A link asks
+before it opens" came up for every one of them. Čovik asked for it to go.
+
+On Windows a link now opens without it when the main window is the one in front
+and the machine was touched — a key, a button, the pointer — within the last
+second (`Links::by_hand`); the same link again within a second is a double click
+and does nothing, another one is asked about. What is asked for any other way is
+asked about as before, and so is every link on Linux and macOS, where the core
+does not know when the machine was touched.
+
+What stands: only `https`, no name before the host, nothing over 2048
+characters; nothing while any question is on the screen; nothing for half a
+minute after a no, and nothing after three.
+
+**What this gives up.**
+
+- Script in the page that waits until the person types or moves the mouse in the
+  program can open an address with up to 2048 characters of what it has read in
+  it, once a second, and the person sees a page open in the browser instead of a
+  question before it. Getting script into the page at all still takes a hole in a
+  sanitiser and one in the CSP.
+- A link that says one site and leads to another is followed there. The question
+  named the site; now only the browser's address bar does, and in a PDF the
+  tooltip.
+
+Not given up: anything while nobody is at the machine, or while they are in
+another program. Narrowing it to a press of a button was considered and left: the
+web page is another process's window, and what Windows tells about buttons
+pressed elsewhere is not reliable enough to leave a person without a question
+they expect not to see.

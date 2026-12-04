@@ -8,7 +8,8 @@
  * The address comes from the file, which is to say from anybody. Only what
  * pdf.js itself accepted as an address is taken (`url`, never `unsafeUrl`), and
  * opening one stays where every other link in the program is opened: the shell
- * sends `https` to the browser, and on the desktop Rust asks first.
+ * sends `https` to the browser, and on the desktop Rust decides whether to ask
+ * first (ADR 0005).
  */
 
 import type { Rect } from './annotations.js';
