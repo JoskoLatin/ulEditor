@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '@uleditor/i18n';
 
 import { useShell } from '../shell/context.js';
+import { record } from '../shell/crash.js';
 import {
   closeScratch,
   saveScratch,
@@ -56,8 +57,18 @@ export function SplitPane() {
     if (!instance) return;
 
     mounted.current = true;
-    void Promise.resolve(instance.mount(mountRef.current)).then(() => instance.focus());
-  }, [open, ready]);
+    const place = mountRef.current;
+    // Called from inside: thrown out of an effect, it would take the window with it.
+    void (async () => instance.mount(place))()
+      .then(() => instance.focus())
+      .catch((error: unknown) => {
+        record(error, { where: 'starting the editor below', format });
+        shell.notify.show(
+          'error',
+          t('Could not open the document: {reason}', { reason: error instanceof Error ? error.message : String(error) }),
+        );
+      });
+  }, [open, ready, format, shell]);
 
   if (!open) return null;
 

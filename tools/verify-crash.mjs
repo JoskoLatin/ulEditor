@@ -23,6 +23,11 @@
  * which is the difference between a program that lost a document and a program
  * that has to be restarted.
  *
+ * **And that it does not take the other documents either.** What was typed in them
+ * and not saved has to be there after one beside them broke, after its tab is closed,
+ * and after a tab is moved to the other group or left alone in it: an editor started
+ * for a second time starts from the file.
+ *
  *   pnpm dev                       # in another terminal
  *   node tools/verify-crash.mjs
  */
@@ -32,6 +37,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { makeBigXlsx } from './fixtures.mjs';
 import './ts-resolve.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -352,16 +358,145 @@ try {
   await page.waitForTimeout(800);
 
   const afterFocus = await alive();
+  /* It used to put the panel over the whole group. An editor that cannot take the
+     caret still shows its document, and so do the ones beside it. */
   check(
-    'an editor that throws is caught, and the rest of the program stands',
-    afterFocus.shell && afterFocus.rootLength > 1000 && afterFocus.boundary,
-    afterFocus.boundary
-      ? `#root ${afterFocus.rootLength} characters, and the panel says so`
-      : `#root ${afterFocus.rootLength} characters, but nothing caught anything`,
+    'an editor that cannot take the caret keeps its document, and the rest of the program stands',
+    afterFocus.shell && afterFocus.rootLength > 1000 && !afterFocus.boundary && (await page.locator('.cm-content:visible').innerText()) === 'probe',
+    `#root ${afterFocus.rootLength} characters`,
   );
+  check('and that is written down', recorded.some((line) => line.includes('refused the caret')));
 
   const bar = await page.locator('.titlebar, .statusbar').count();
   check('the title bar and the status bar are still there', bar > 0, `${bar}`);
+
+  /* ── the documents beside the broken one ───────────────────────────── */
+
+  const tab = (name) => page.locator('.tabbar .tab', { hasText: name });
+  const drop = async (name, text) => {
+    await page.evaluate(
+      ([fileName, body]) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([typeof body === 'string' ? body : new Uint8Array(body)], fileName));
+        window.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
+      },
+      [name, typeof text === 'string' ? text : [...text]],
+    );
+    await tab(name).waitFor({ timeout: 15000 });
+    await page.waitForTimeout(700);
+  };
+  const shown = () => page.locator('.group[data-focused="true"] .cm-content:visible').first();
+  /** Everything in the editor in front, and not only the lines it has drawn. */
+  const text = async (name) => {
+    await tab(name).click();
+    await page.waitForTimeout(150);
+    return shown().evaluate((el) => el.cmTile?.view?.state?.doc?.toString() ?? el.cmView?.view?.state?.doc?.toString() ?? el.innerText);
+  };
+
+  await page.reload();
+  await page.waitForSelector('.shell', { timeout: 20000 });
+  const long = Array.from({ length: 400 }, (_, i) => `redak ${i}`).join('\n');
+  for (const name of ['rad.md', 'rad.ts']) {
+    await drop(name, long);
+    await shown().click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type(' NESPREMLJENO');
+  }
+  const typed = async () => (await text('rad.md')).endsWith('redak 399 NESPREMLJENO') && (await text('rad.ts')).endsWith('redak 399 NESPREMLJENO');
+  check('two documents are open, with something typed in each', await typed());
+
+  /* An editor that throws at once, from inside the effect that starts it — and again
+     when it is ended. A spreadsheet did the first, and the whole group went. */
+  await page.evaluate(async () => {
+    const { tabInstances } = await import('/src/state/workspace.ts');
+    const set = tabInstances.set;
+    tabInstances.set = (id, instance) => {
+      tabInstances.set = set;
+      instance.mount = () => {
+        throw new Error('this editor does not start');
+      };
+      instance.unmount = () => {
+        throw new Error('nor does it end');
+      };
+      return set(id, instance);
+    };
+  });
+  await drop('slomljen.txt', 'x');
+  check(
+    'a document whose editor does not start says so in its own place',
+    (await page.locator('.surface-error:visible').innerText()).includes('this editor does not start') && (await page.locator('.tabbar .tab').count()) === 3,
+  );
+  check('what was typed in the others is there', await typed());
+  await tab('slomljen.txt').locator('.close').click();
+  await page.waitForTimeout(300);
+  check('its tab can be closed, and they are there still', (await tab('slomljen.txt').count()) === 0 && (await typed()));
+
+  /* What throws beside the documents: the tabs themselves, which the panel over the
+     group is for. It said that closing the tab is the way back, and it was not. */
+  await drop('treci.txt', 'x');
+  await tab('rad.ts').click();
+  await page.evaluate(() => {
+    const real = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (...how) {
+      if (!this.closest('.tabbar')) return real.apply(this, how);
+      Element.prototype.scrollIntoView = real;
+      throw new Error('the tabs do not scroll');
+    };
+  });
+  await tab('treci.txt').click();
+  await page.waitForTimeout(400);
+  const panel = page.locator('.group > .mount .surface-error');
+  check('tabs that cannot be drawn leave the panel', (await panel.count()) === 1);
+  await panel.locator('button').click();
+  await page.waitForTimeout(500);
+  check('closing the tab brings the others back, with what was typed', (await panel.count()) === 0 && (await page.locator('.tabbar .tab').count()) === 2 && (await typed()));
+
+  /* ── the other group ───────────────────────────────────────────────── */
+
+  const scroller = () => page.locator('.group[data-focused="true"] .cm-scroller:visible').first();
+  await tab('rad.md').click();
+  await scroller().evaluate((el) => void (el.scrollTop = 1234));
+  await page.waitForTimeout(200);
+  const placed = await scroller().evaluate((el) => el.scrollTop);
+  await tab('rad.md').dblclick();
+  await page.waitForSelector('.group[data-split="true"]', { timeout: 5000 });
+  await page.waitForTimeout(400);
+  const moved = await scroller().evaluate((el) => el.scrollTop);
+  check('a tab moved to the other group is where it was', placed > 1000 && Math.abs(moved - placed) < 40, `${placed} and ${moved}`);
+  check('with what was typed in it, and in the one that stayed', await typed());
+
+  /* The text editor finds its place again by itself. A plain scrolled element is at its
+     top once it has been out of the page. */
+  await tab('rad.ts').click();
+  await drop('tablica.xlsx', makeBigXlsx(2000, 5));
+  const sheet = page.locator('.ul-sheet-scroll:visible');
+  await sheet.waitFor({ timeout: 20000 });
+  await sheet.evaluate((el) => void (el.scrollTop = 1500));
+  await page.waitForTimeout(300);
+  await tab('tablica.xlsx').dblclick();
+  await page.waitForTimeout(500);
+  const there = await sheet.evaluate((el) => el.scrollTop);
+  check('so is a spreadsheet', there === 1500 && (await page.locator('.ul-sheet-book').count()) === 1, `${there}`);
+  await tab('tablica.xlsx').locator('.close').click();
+  await page.waitForTimeout(200);
+
+  /* The only tab on the left goes, and the one on the right takes its place: it is
+     moved as well, and nobody asked for that. */
+  await drop('cetvrti.txt', 'x');
+  await tab('rad.ts').click();
+  await page.evaluate(async () => {
+    const { useWorkspace } = await import('/src/state/workspace.ts');
+    const { tabs, closeTab } = useWorkspace.getState();
+    for (const one of tabs) if (one.group === 'left' && one.name !== 'rad.ts') closeTab(one.id);
+    closeTab(tabs.find((one) => one.name === 'rad.ts').id);
+  });
+  await page.waitForSelector('.group[data-split="false"]', { timeout: 5000 });
+  await page.waitForTimeout(300);
+  check('so is one left alone in a group that is closed', (await text('rad.md')).endsWith('redak 399 NESPREMLJENO'));
+  await shown().click();
+  await page.keyboard.press('Control+z');
+  await page.waitForTimeout(150);
+  check('and its undo goes back to before all of this', !(await text('rad.md')).includes('NESPREMLJENO'));
 } catch (err) {
   check('ran without an exception', false, err instanceof Error ? err.message : String(err));
   if (page) {

@@ -27,6 +27,7 @@ export function EditorGroup({ group }: { group: GroupId }) {
   const focusGroup = useWorkspace((s) => s.focusGroup);
   const split = useWorkspace((s) => s.tabs.some((tab) => tab.group === 'right'));
   const active = useWorkspace((s) => s.active[group]);
+  const tabs = useWorkspace((s) => s.tabs.filter((tab) => tab.group === group).map((tab) => tab.id).join(' '));
   const format = useWorkspace((s) => s.tabs.find((tab) => tab.id === s.active[group])?.format);
   const providerId = useWorkspace((s) => s.tabs.find((tab) => tab.id === s.active[group])?.providerId);
 
@@ -49,6 +50,7 @@ export function EditorGroup({ group }: { group: GroupId }) {
        * the surface alone is not in its ancestry and would never have run.
        */}
       <Boundary
+        resetKey={tabs}
         onError={(error, componentStack) =>
           record(error, { where: `the ${group} group`, format, providerId, componentStack })
         }

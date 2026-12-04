@@ -19,6 +19,7 @@ import { t } from '@uleditor/i18n';
 
 import { isHandheld, type Shell } from '../host/index.js';
 import { detectByName } from '../host/detect.js';
+import { record } from './crash.js';
 import { isNarrow } from './narrow.js';
 import { forget, rememberFile, rememberFolder } from './recent.js';
 import { documentScope } from '../host/document-scope.js';
@@ -543,7 +544,12 @@ export async function closeTab(shell: Shell, id: string): Promise<void> {
     }
   }
 
-  tabInstances.get(id)?.unmount();
+  try {
+    tabInstances.get(id)?.unmount();
+  } catch (error) {
+    // One that broke while starting can break while ending, and the tab goes all the same.
+    record(error, { where: 'ending an editor', format: tab.format, providerId: tab.providerId });
+  }
   tabInstances.delete(id);
   tabDocuments.delete(id);
   void tabScopes.get(id)?.release().catch(() => {});

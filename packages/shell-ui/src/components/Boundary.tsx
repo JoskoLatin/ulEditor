@@ -22,8 +22,12 @@
  * window would go white exactly as before with the feature built and shipped.
  *
  * What stays alive is everything outside the group: the title bar, the activity
- * bar, the sidebar, the menus and the status bar. That is what makes "close the
- * tab" a way back rather than a suggestion printed on a dead page.
+ * bar, the sidebar, the menus and the status bar. And once the tabs of the group are
+ * others than they were, it is drawn again (`resetKey`). That is what makes "close
+ * the tab" a way back rather than a suggestion printed on a dead page: the first
+ * version never let go of what it had caught, so the documents beside the closed one
+ * did not come back either. Their editors are not started anew (`Pane`), so what was
+ * not saved in them is there.
  */
 
 import { Component, type ErrorInfo, type ReactNode } from 'react';
@@ -36,6 +40,8 @@ interface Props {
   children: ReactNode;
   /** Called with what broke, so it can be written down where a person can send it. */
   onError?(error: Error, componentStack: string): void;
+  /** When this is another than it was at the error, what is inside is tried again. */
+  resetKey?: string;
   /** Offered as the way out; the group decides what closing means. */
   onDismiss?(): void;
 }
@@ -57,6 +63,10 @@ export class Boundary extends Component<Props, State> {
        cannot open. The stack is React's component stack, not the JavaScript one:
        it names the component that threw, which is the half that says where. */
     this.props.onError?.(error, info.componentStack ?? '');
+  }
+
+  override componentDidUpdate(before: Props): void {
+    if (this.state.error && before.resetKey !== this.props.resetKey) this.setState({ error: null });
   }
 
   override render(): ReactNode {
