@@ -71,6 +71,8 @@
   "Move the tab to the other side": "Premjesti karticu na drugu stranu",
   "Go to the other side": "Idi na drugu stranu",
   "This link is not opened: only plain https addresses are. It leads to {url}": "Ovaj link se ne otvara: otvaraju se samo obične https adrese. Vodi na {url}",
+  "There is no sheet called {name} in this workbook.": "U ovoj radnoj knjizi nema lista {name}.",
+  "Only the first 200,000 links of a workbook are shown.": "Prikazano je samo prvih 200.000 linkova u radnoj knjizi.",
   "Go to this place in the document": "Idi na ovo mjesto u dokumentu",
   "The place this link leads to is not in the document.": "Mjesta na koje ovaj link vodi nema u dokumentu.",
   "Reading mode": "Način čitanja",

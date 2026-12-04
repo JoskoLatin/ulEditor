@@ -300,6 +300,17 @@
   color: var(--danger);
 }
 
+.ul-sheet-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.ul-sheet-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* A cell holding a formula — a dot at the bottom right, as in the spreadsheets people know. */
 .ul-sheet td[title] {
   background-image: linear-gradient(

@@ -27,6 +27,7 @@
 import { t } from '@uleditor/i18n';
 
 import type { Recalculation } from './formula.js';
+import { outsideOf, type CellLink } from './sheet-links.js';
 import { columnName, formatNumber, type Cell, type Merge, type Sheet } from './xlsx.js';
 
 /** What a cell shows: the file's value, or what was typed over it. */
@@ -42,6 +43,16 @@ export interface GridCell {
    * still the best guess, but it must not go on looking like an answer.
    */
   stale?: boolean;
+}
+
+/** How many cells the merges of a sheet can cover. Those past it are drawn one by one. */
+const MOST_COVERED = 1_000_000;
+
+/** What a cell that is a link says of where it leads. */
+function describeLink(link: CellLink): string {
+  if (link.url !== undefined) return outsideOf(link).label;
+  const { sheet, row, col } = link.place;
+  return `${sheet ? `${sheet}!` : ''}${columnName(col)}${row + 1}`;
 }
 
 /**
@@ -122,16 +133,28 @@ export class SheetGrid {
     this.#sheet = sheet;
     this.#lookup = lookup;
 
+    let left = MOST_COVERED;
     for (const merge of sheet.merges) {
-      this.#spans.set(`${merge.row},${merge.col}`, merge);
+      // What lies past the sheet is not drawn, and a merge can lie over all there could be.
+      const rows = Math.min(merge.rows, sheet.rows - merge.row);
+      const cols = Math.min(merge.cols, sheet.cols - merge.col);
+      const anchor = `${merge.row},${merge.col}`;
+      /* One over another is no merge either; Excel repairs a file that has it. Asked
+         this way round, because a row of three hundred digits makes these no numbers. */
+      if (!(rows > 0 && cols > 0) || this.#spans.has(anchor) || this.#covered.has(anchor)) continue;
+      if (rows * cols > left) continue;
+      left -= rows * cols;
+      this.#spans.set(anchor, merge);
       if (merge.rows > 1) this.#tall.push(merge);
-      for (let r = 0; r < merge.rows; r++) {
-        for (let c = 0; c < merge.cols; c++) {
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
           if (r === 0 && c === 0) continue;
           this.#covered.add(`${merge.row + r},${merge.col + c}`);
         }
       }
     }
+    // Under a later and larger one it is not drawn, and would be looked for at every scroll.
+    this.#tall = this.#tall.filter((merge) => !this.#covered.has(`${merge.row},${merge.col}`));
 
     const table = document.createElement('table');
     table.className = 'ul-sheet';
@@ -536,7 +559,21 @@ export class SheetGrid {
 
   #fill(td: HTMLElement, ref: string): void {
     const cell = this.#lookup(ref);
-    td.textContent = cell?.text ?? '';
+    const text = cell?.text ?? '';
+    const link = text ? this.#sheet.links?.get(ref) : undefined;
+    if (link) {
+      /* Round the words and not the whole cell: what is left beside them is where
+         a cell is taken hold of without following its link. The click itself is
+         the editor's, which has to tell one from the first half of a double one. */
+      const anchor = document.createElement('a');
+      anchor.className = 'ul-sheet-link';
+      anchor.href = link.url !== undefined && outsideOf(link).opens ? outsideOf(link).url : '#';
+      anchor.rel = 'noopener noreferrer';
+      anchor.draggable = false;
+      anchor.title = describeLink(link);
+      anchor.textContent = text;
+      td.replaceChildren(anchor);
+    } else td.textContent = text;
     if (cell?.kind) td.dataset.kind = cell.kind;
     else delete td.dataset.kind;
     if (cell?.stale) td.dataset.stale = 'true';
@@ -559,6 +596,11 @@ export class SheetGrid {
     for (const td of this.#body.querySelectorAll<HTMLElement>('td[data-ref]')) {
       this.#fill(td, td.dataset.ref ?? '');
     }
+  }
+
+  /** Draws one cell again — after it was opened for typing and nothing was typed. */
+  redraw(td: HTMLElement): void {
+    this.#fill(td, td.dataset.ref ?? '');
   }
 
   /** The cell at this position if it is in the page, following a merge to its anchor. */

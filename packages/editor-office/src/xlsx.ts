@@ -12,6 +12,7 @@
 import { unescapeXml } from './docx-edit.js';
 import { parseA1, type TableRange } from './formula.js';
 import { attr, attrNum, openArchive, readRelationships, readText, readXml, tags, type Archive } from './ooxml.js';
+import { MOST_LINKS, linkInFormula, readLinks, type CellLink, type RawLink } from './sheet-links.js';
 import { getLocale, t } from '@uleditor/i18n';
 
 export type CellKind = 'number' | 'text' | 'bool' | 'error' | 'date';
@@ -60,6 +61,8 @@ export interface Sheet {
   arrays?: ArrayRange[];
   /** Too many array formulas to keep track of: shown, and not edited. */
   locked?: true;
+  /** Where the cells that are links lead, by the same key as the cells. */
+  links?: Map<string, CellLink>;
 }
 
 export interface ArrayRange {
@@ -149,6 +152,7 @@ export const MOST_ARRAYS = 100_000;
 interface Budget {
   chars: number;
   arrayCells: number;
+  links: number;
 }
 
 /** The note for a sheet that reached past what is shown — one sentence for every reader. */
@@ -663,6 +667,7 @@ interface ReadSheet {
   truncated: boolean;
   arrays: ArrayRange[];
   locked: boolean;
+  links: RawLink[];
 }
 
 /**
@@ -684,6 +689,7 @@ function readSheet(xml: string, shared: string[], styles: StyleBook, budget: Bud
   const widths = new Map<number, number>();
   const masters = new Map<string, { text: string; row: number; col: number }>();
   const arrays: ArrayRange[] = [];
+  const links: RawLink[] = [];
   /* Zero, not minus one: an empty sheet is still drawn as one cell, which is
      where somebody types the first value into it. */
   let maxRow = 0;
@@ -822,6 +828,14 @@ function readSheet(xml: string, shared: string[], styles: StyleBook, budget: Bud
         break;
       }
 
+      case 'hyperlink': {
+        if (links.length > MOST_LINKS) break;
+        const tag = reader.tag();
+        const ref = attrOf(tag, 'ref');
+        if (ref) links.push({ ref, id: attrOf(tag, 'id'), location: attrOf(tag, 'location') });
+        break;
+      }
+
       case 'col': {
         const tag = reader.tag();
         const [min, max, width] = ['min', 'max', 'width'].map((key) => {
@@ -843,7 +857,7 @@ function readSheet(xml: string, shared: string[], styles: StyleBook, budget: Bud
    * ranges, returned, are what guards an unmarked cell (`arrayAt`).
    */
   if (arrays.length > MOST_ARRAYS) {
-    return { cells, rows: maxRow + 1, cols: maxCol + 1, merges, widths, truncated, arrays: [], locked: true };
+    return { cells, rows: maxRow + 1, cols: maxCol + 1, merges, widths, truncated, arrays: [], locked: true, links };
   }
   for (const array of arrays) {
     const inside = (r: number, c: number) =>
@@ -871,7 +885,7 @@ function readSheet(xml: string, shared: string[], styles: StyleBook, budget: Bud
     }
   }
 
-  return { cells, rows: maxRow + 1, cols: maxCol + 1, merges, widths, truncated, arrays, locked: false };
+  return { cells, rows: maxRow + 1, cols: maxCol + 1, merges, widths, truncated, arrays, locked: false, links };
 }
 
 /**
@@ -953,7 +967,7 @@ export function readXlsx(bytes: Uint8Array): Workbook {
 
   const sheets: Sheet[] = [];
   const tables = new Map<string, TableRange>();
-  const budget: Budget = { chars: MOST_SHIFTED_FORMULA_CHARS, arrayCells: MOST_ARRAY_CELLS };
+  const budget: Budget = { chars: MOST_SHIFTED_FORMULA_CHARS, arrayCells: MOST_ARRAY_CELLS, links: MOST_LINKS };
   /* One sheet, read once. Excel never names a part twice; a workbook that
      does would have it read, and held, once for every time (the review of
      card 530: one 16 MiB sheet named twenty times, 664 MiB). */
@@ -972,6 +986,17 @@ export function readXlsx(bytes: Uint8Array): Workbook {
     if (read.truncated) notes.add(truncationNote());
     readTables(archive, path, name, tables);
 
+    const addresses = read.links.length > 0 ? readRelationships(archive, path) : null;
+    const links = readLinks(read.links, (id) => addresses?.get(id)?.target, read, budget);
+    const made = new Map<string, CellLink | null>();
+    for (const [key, { formula }] of read.cells) {
+      if (formula === undefined || formula.length > MAX_FORMULA_CHARS) continue;
+      let link = made.get(formula);
+      if (link === undefined) made.set(formula, (link = linkInFormula(formula)));
+      if (link && budget.links-- > 0) links.set(key, link);
+    }
+    if (budget.links < 0) notes.add('Only the first 200,000 links of a workbook are shown.');
+
     sheets.push({
       name,
       path,
@@ -983,6 +1008,7 @@ export function readXlsx(bytes: Uint8Array): Workbook {
       arrays: read.arrays,
       ...(read.truncated ? { readTo: MAX_COLS } : {}),
       ...(read.locked ? { locked: true as const } : {}),
+      ...(links.size > 0 ? { links } : {}),
     });
     if (read.locked) notes.add('A sheet with more array formulas than this program keeps track of is shown, and not edited.');
   }

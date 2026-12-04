@@ -67,6 +67,7 @@ import { buildXlsx, convertedName } from './xlsx-write.js';
 import { arrayAt, columnName, readXlsx, type Sheet, type Workbook } from './xlsx.js';
 import { recalculateBook, type Recalculation } from './formula.js';
 import { SheetGrid, shownFormula, type GridCell } from './sheet-grid.js';
+import { outsideOf, type CellLink } from './sheet-links.js';
 
 export { renderDocx } from './docx.js';
 export { columnName, readXlsx } from './xlsx.js';
@@ -2434,6 +2435,7 @@ class XlsxPreviewEditor implements EditorInstance {
     const grid = document.createElement('div');
     grid.className = 'ul-sheet-scroll';
     grid.addEventListener('dblclick', this.#onDoubleClick);
+    grid.addEventListener('click', this.#onClick);
     root.appendChild(grid);
 
     const tabs = document.createElement('div');
@@ -2456,6 +2458,8 @@ class XlsxPreviewEditor implements EditorInstance {
   }
 
   #showSheet(index: number): void {
+    // A link clicked just before would take the person back from the sheet they chose.
+    clearTimeout(this.#following);
     const sheet = this.workbook.sheets[index];
     const grid = this.#grid;
     if (!sheet || !grid) return;
@@ -2501,12 +2505,66 @@ class XlsxPreviewEditor implements EditorInstance {
 
   unmount(): void {
     showHit(null);
+    clearTimeout(this.#following);
     this.#grid?.removeEventListener('dblclick', this.#onDoubleClick);
+    this.#grid?.removeEventListener('click', this.#onClick);
     for (const view of this.#grids.values()) view.detach();
     this.#grids.clear();
     this.#root?.remove();
     this.#root = null;
     this.#grid = null;
+  }
+
+  /* ── following a link ────────────────────────────────────────────── */
+
+  #following: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * A click on a link follows it — once it is clear it was not the first half of
+   * a double-click, which opens the cell. In a list of shops every cell of a column
+   * is a link, and followed at once none of them could be retyped.
+   */
+  #onClick = (event: MouseEvent): void => {
+    clearTimeout(this.#following);
+    const anchor = (event.target as HTMLElement | null)?.closest('a.ul-sheet-link');
+    if (!anchor) return;
+    event.preventDefault();
+
+    const index = this.#active;
+    const link = this.workbook.sheets[index]?.links?.get(anchor.closest<HTMLElement>('td[data-ref]')?.dataset.ref ?? '');
+    if (!link || event.detail > 1) return;
+    // Text marked across a link ends with a click on it.
+    const selection = document.getSelection();
+    if (event.detail === 1 && selection && !selection.isCollapsed) return;
+
+    const follow = () => this.#follow(link, index);
+    // From the keyboard there is no second half to wait for.
+    if (event.detail === 0) follow();
+    else this.#following = setTimeout(follow, 300);
+  };
+
+  #follow(link: CellLink, from: number): void {
+    if (link.url !== undefined) {
+      const { url, opens, label } = outsideOf(link);
+      if (opens) this.host.openExternal?.(url);
+      else {
+        this.host.notify.show(
+          'info',
+          t('This link is not opened: only plain https addresses are. It leads to {url}', { url: label }),
+        );
+      }
+      return;
+    }
+
+    const { sheet, row, col } = link.place;
+    const name = sheet?.toLowerCase();
+    const index = name === undefined ? from : this.workbook.sheets.findIndex((s) => s.name.toLowerCase() === name);
+    if (index < 0) {
+      this.host.notify.show('info', t('There is no sheet called {name} in this workbook.', { name: (sheet ?? '').slice(0, 60) }));
+      return;
+    }
+    if (this.#active !== index) this.#showSheet(index);
+    this.#revealCell(row, col);
   }
 
   /* ── editing the cells ───────────────────────────────────────────── */
@@ -2522,6 +2580,7 @@ class XlsxPreviewEditor implements EditorInstance {
     if (!(target instanceof HTMLElement) || target.isContentEditable) return;
 
     const sheet = this.workbook.sheets[this.#active];
+    const view = this.#grids.get(this.#active);
     const ref = target.dataset.ref ?? '';
     if (!sheet || !ref) return;
 
@@ -2553,6 +2612,8 @@ class XlsxPreviewEditor implements EditorInstance {
     event.preventDefault();
     const key = `${this.#active}:${ref}`;
     const before = target.textContent ?? '';
+    // The words of a link are typed into as words; it is put back round them after.
+    target.textContent = before;
 
     target.contentEditable = 'plaintext-only';
     target.focus();
@@ -2564,7 +2625,10 @@ class XlsxPreviewEditor implements EditorInstance {
       target.contentEditable = 'false';
 
       const after = target.textContent ?? '';
-      if (after === before) return;
+      if (after === before) {
+        view?.redraw(target);
+        return;
+      }
       this.#record(key, after);
       target.dataset.kind = typedKind(after);
     };

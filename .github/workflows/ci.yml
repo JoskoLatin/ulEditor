@@ -213,6 +213,9 @@ jobs:
           # Pages taken out of a document are sent: what was erased on screen must not
           # be in them.
           node tools/verify-pdf-extract.mjs --url http://localhost:5273
+          # The links of a spreadsheet are kept apart from its cells, and were read
+          # past: seen, and leading only where a link may.
+          node tools/verify-sheet-links.mjs --url http://localhost:5273
           # Diagrams in Markdown, where the claim worth checking is as much about
           # what is not fetched: mermaid is two thirds of a megabyte gzipped, and
           # a document without a fence must not pay for it. The network is
