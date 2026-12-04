@@ -166,6 +166,18 @@ check(
     markRecalc(existing),
   );
   check('a marked workbook is left alone', markRecalc(markRecalc(plain)) === markRecalc(plain));
+  const refusing = '<workbook><sheets/><calcPr calcId="1" fullCalcOnLoad="0" forceFullCalc="0"/></workbook>';
+  check(
+    'one that says no to it is told otherwise',
+    markRecalc(refusing) === refusing.replace('fullCalcOnLoad="0"', 'fullCalcOnLoad="1"'),
+    markRecalc(refusing),
+  );
+  const ordered = '<workbook><bookViews><workbookView><extLst/></workbookView></bookViews><sheets><sheet/></sheets><pivotCaches/><extLst/></workbook>';
+  check(
+    'a calcPr is put where the order of a workbook has it',
+    markRecalc(ordered) === ordered.replace('<pivotCaches/>', '<calcPr fullCalcOnLoad="1"/><pivotCaches/>'),
+    markRecalc(ordered),
+  );
 }
 
 /* ── the archive as a whole ──────────────────────────────────────────── */

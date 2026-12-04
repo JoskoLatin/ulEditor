@@ -309,19 +309,33 @@ export function applyCellEdits(xml: string, spans: SheetSpans, edits: CellEdit[]
   return out;
 }
 
+/** What can stand after a `calcPr`. The order is fixed, and Excel repairs a file that has another. */
+const AFTER_CALC =
+  /<(?:oleSize|customWorkbookViews|pivotCaches|smartTagPr|smartTagTypes|webPublishing|fileRecoveryPr|webPublishObjects|extLst)\b|<\/workbook>/;
+
 /**
  * Marks the workbook for a full recalculation when it is next opened.
  *
  * An edited input leaves every formula's cached result stale, and Excel
  * trusts the cache unless told otherwise — the file would show yesterday's
- * totals over today's numbers. One attribute says otherwise.
+ * totals over today's numbers. One attribute says otherwise, and a file can
+ * have it already and say no with it.
  */
 export function markRecalc(workbookXml: string): string {
-  if (/fullCalcOnLoad=/.test(workbookXml)) return workbookXml;
-  if (/<calcPr\b/.test(workbookXml)) {
-    return workbookXml.replace(/<calcPr\b/, '<calcPr fullCalcOnLoad="1"');
+  const found = /<calcPr\b[^>]*>/.exec(workbookXml);
+  if (found) {
+    const [tag] = found;
+    const marked = tag.replace(/\bfullCalcOnLoad\s*=\s*(?:"[^"]*"|'[^']*')/, 'fullCalcOnLoad="1"');
+    return (
+      workbookXml.slice(0, found.index) +
+      (/\bfullCalcOnLoad\s*=/.test(tag) ? marked : tag.replace('<calcPr', '<calcPr fullCalcOnLoad="1"')) +
+      workbookXml.slice(found.index + tag.length)
+    );
   }
-  return workbookXml.replace('</workbook>', '<calcPr fullCalcOnLoad="1"/></workbook>');
+  // After the sheets: what stands before them can have an `extLst` of its own.
+  const from = Math.max(0, workbookXml.search(/<\/sheets>/));
+  const at = workbookXml.slice(from).search(AFTER_CALC);
+  return at < 0 ? workbookXml : `${workbookXml.slice(0, from + at)}<calcPr fullCalcOnLoad="1"/>${workbookXml.slice(from + at)}`;
 }
 
 /**
