@@ -724,25 +724,21 @@ async function checkPdf(bytes) {
   }
 
   /*
-   * Reordering, which is the one page operation the editor performs by
-   * rebuilding the document — and the one it declares a loss for, because
-   * bookmarks, forms and attachments live outside the page tree and do not
-   * survive the copy. What must survive is the pages themselves: every one of
-   * them, byte for byte, in its new place. Asserting that is what keeps the
-   * declared loss honest — a save that quietly lost a page as well would look
-   * exactly the same to somebody reading the warning.
+   * Reordering, which writes the page tree anew over the same document. Every
+   * page must be there, byte for byte, in its new place — and nothing is declared
+   * lost, because bookmarks, forms and attachments stay where they were.
    */
   let moved = '';
   if (before.count > 1) {
     const swapped = [...plan];
     [swapped[0], swapped[1]] = [swapped[1], swapped[0]];
-    const rebuilt = await saveDocument(bytes, swapped, [], before.count);
-    const afterSwap = await pdfShape(rebuilt.bytes);
+    const reordered = await saveDocument(bytes, swapped, [], before.count);
+    const afterSwap = await pdfShape(reordered.bytes);
 
     if (afterSwap.count !== before.count) return { fail: 'reordering changed the page count' };
     const swapMoved = pagesHeld(before, afterSwap, swapped.map((entry) => entry.source));
     if (swapMoved) return { fail: `reordering lost a page: ${swapMoved}` };
-    if (rebuilt.lost.length === 0) return { fail: 'reordering is lossy and said nothing' };
+    if (reordered.lost.length > 0) return { fail: `reordering declared a loss: ${reordered.lost[0]}` };
     moved = ' · reordered';
   }
 

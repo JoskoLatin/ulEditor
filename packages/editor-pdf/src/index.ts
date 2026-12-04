@@ -34,6 +34,8 @@ import {
   type SaveResult,
   type SaveTarget,
   type WriteOptions,
+  describeUrl,
+  opensOutside,
 } from '@uleditor/plugin-sdk';
 import { t } from '@uleditor/i18n';
 
@@ -51,7 +53,7 @@ import {
 } from './annotations.js';
 import { ensureWebFont, fetchDisplayFont, loadFontBytes, screenHasFont } from './fonts.js';
 import { icon } from './icons.js';
-import { describeUrl, linksFrom, opensOutside, pointOf, type Destination, type PdfLink } from './links.js';
+import { linksFrom, pointOf, type Destination, type PdfLink } from './links.js';
 import { fallbackWarning, findEditableLine, type EditableLine } from './edit.js';
 import { applyRetype, changedSpan, unwritable } from './retype.js';
 import { previewRedaction, type Redaction } from './redact.js';
@@ -942,8 +944,24 @@ class PdfEditor implements EditorInstance {
       const target = await this.host.fs.pickSaveTarget(`${base} - ${t('pages')}.pdf`, ['pdf']);
       if (!target) return;
 
-      await this.host.fs.writeBytes(target, await extractPages(this.source, [...this.#plan], positions));
-      this.host.notify.show('info', t('Extracted {n} pages.', { n: positions.length }));
+      // As they are here: unfinished typing and a retype on its way go along.
+      this.#finishTextEdit();
+      await this.#committing;
+      const { bytes, lost } = await extractPages(
+        this.source,
+        [...this.#plan],
+        positions,
+        this.#annotations,
+        this.pdf.numPages,
+        loadFontBytes,
+        this.#redactions,
+        [...this.#dropped],
+      );
+      await this.host.fs.writeBytes(target, bytes);
+      this.host.notify.show(
+        lost.length > 0 ? 'warning' : 'info',
+        [t('Extracted {n} pages.', { n: positions.length }), ...lost].join(' '),
+      );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       this.host.notify.show(

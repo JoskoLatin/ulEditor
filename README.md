@@ -778,10 +778,10 @@ extracted text: it asks whether anything at all on the page moved, including
 what text extraction cannot see. Annotating and rotating must leave every page
 byte-identical and declare no loss; deleting a page must leave the others
 exactly as they were, in their own places; reordering must keep every page
-whole in its new place *and* say what it costs, since it rebuilds the document
-and bookmarks, forms and attachments do not survive the copy. A save that
-quietly lost a page as well would read the same to somebody looking at that
-warning.
+whole in its new place, and declare no loss either. That a deleted page is also
+*out of the file*, and not only out of sight, is `verify-pdf-pages`: it searches
+every object of what was written, after a deletion, a deletion with a move, and
+an extraction.
 
 **It never writes to the corpus.** With no folder named it runs over the
 fixtures instead and says so: that proves the harness still works, not that the

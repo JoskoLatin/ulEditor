@@ -9,7 +9,8 @@
  * and objects nothing points at any more, left by an earlier save.
  *
  * Everything here belongs to [`redact.ts`](./redact.ts) and runs only on a page
- * whose text was really removed.
+ * whose text was really removed. Taking out a whole page ([`pages.ts`](./pages.ts))
+ * borrows a little of it.
  */
 
 import {
@@ -18,22 +19,22 @@ import {
   PDFHexString,
   PDFInvalidObject,
   PDFName,
+  PDFNull,
   PDFNumber,
   PDFRawStream,
   PDFRef,
   PDFStream,
   PDFString,
-  decodePDFRawStream,
 } from 'pdf-lib';
 import type { PDFDocument, PDFObject, PDFPage } from 'pdf-lib';
 
 import type { Point, Rect } from './annotations.js';
-import { mayDrawText } from './content.js';
+import { decoded, mayDrawText } from './content.js';
 
 const name = (value: string) => PDFName.of(value);
 
 /** What a reader takes instead of the glyphs, and a title made from them. */
-const REPLACEMENTS = ['ActualText', 'Alt', 'E', 'T'];
+const REPLACEMENTS = ['ActualText', 'Alt', 'E', 'T', 'Phoneme'];
 
 const TEXT_MARKUP = new Set(['/Highlight', '/Underline', '/StrikeOut', '/Squiggly']);
 
@@ -244,12 +245,14 @@ export function linksLeadingTo(doc: PDFDocument, addresses: Set<string>): number
 
 /* ── the replacement text ────────────────────────────────────────────── */
 
-/** Takes the replacement text out of a dictionary — and the summary a table keeps among its attributes. */
+/** Takes the replacement text out of a dictionary — and what is said in words among its attributes. */
 export function dropReplacements(dict: PDFDict): void {
   for (const key of REPLACEMENTS) dict.delete(name(key));
   const raw = dict.lookup(name('A'));
   for (const attributes of raw instanceof PDFArray ? raw.asArray().map((_, i) => raw.lookup(i)) : [raw]) {
-    if (attributes instanceof PDFDict) attributes.delete(name('Summary'));
+    if (!(attributes instanceof PDFDict)) continue;
+    for (const key of ['Summary', 'Short']) attributes.delete(name(key));
+    if (attributes.lookup(name('O')) === name('UserProperties')) attributes.delete(name('P'));
   }
 }
 
@@ -345,7 +348,7 @@ export function wordsElsewhere(doc: PDFDocument, words: Set<string>): Elsewhere[
   const metadata = doc.catalog.lookup(name('Metadata'));
   if (metadata instanceof PDFRawStream) {
     try {
-      properties.push(new TextDecoder().decode(decodePDFRawStream(metadata).decode()));
+      properties.push(new TextDecoder().decode(decoded(metadata)));
     } catch {
       // Metadata nothing can unpack says nothing to anybody else either.
     }
@@ -377,7 +380,42 @@ export function wordsElsewhere(doc: PDFDocument, words: Set<string>): Elsewhere[
   return found;
 }
 
+/* ── a picture of the pages ──────────────────────────────────────────── */
+
+/**
+ * Takes out what the document says of itself where that has a picture in it.
+ *
+ * Programs for layout put one of the first page there, in letters, big enough to be
+ * recognised, and pictures of what was placed on the others. What is said in words —
+ * the title, the author — is also in the properties, which stay. Metadata that
+ * cannot be read goes as well: there is no telling what is in it.
+ */
+export function dropPictures(doc: PDFDocument): void {
+  const metadata = doc.catalog.lookup(name('Metadata'));
+  if (!metadata) return;
+  try {
+    if (doc.context.trailerInfo.Encrypt || !(metadata instanceof PDFRawStream)) throw new Error('cannot be read');
+    // Written in two bytes a letter, every other one is empty.
+    const text = new TextDecoder('latin1').decode(decoded(metadata).filter((byte) => byte !== 0));
+    if (!/thumbnail|gimg|pantry/i.test(text)) return;
+  } catch {
+    // Then it goes.
+  }
+  doc.catalog.delete(name('Metadata'));
+}
+
 /* ── what nothing points at ──────────────────────────────────────────── */
+
+/**
+ * What something pdf-lib could not parse points at, read off its bytes. It is written
+ * back as it was, and other readers may well make it out.
+ */
+export function refsIn(object: PDFInvalidObject): PDFRef[] {
+  const raw = new Uint8Array(object.sizeInBytes());
+  object.copyBytesInto(raw, 0);
+  const found = new TextDecoder('latin1').decode(raw).matchAll(/(?<!\d)(\d{1,10})\s+(\d{1,5})\s+R\b/g);
+  return Array.from(found, ([, number, generation]) => PDFRef.of(Number(number), Number(generation)));
+}
 
 /**
  * Deletes every object the document no longer reaches.
@@ -385,11 +423,16 @@ export function wordsElsewhere(doc: PDFDocument, words: Set<string>): Elsewhere[
  * pdf-lib writes out whatever it read, reached or not. A stream of the page as it
  * was, an action whose link is gone, a version from before somebody else's edit:
  * no reader draws them, and any tool that unpacks a PDF prints them.
+ *
+ * What still points at something that is not there is made to point at nothing,
+ * which is what it means already. Left as it was, the number would be free for the
+ * next object written, and the link would lead to that.
  */
 export function dropUnreachable(doc: PDFDocument): number {
   const { context } = doc;
   const { Root, Info, Encrypt, ID } = context.trailerInfo;
 
+  const isNowhere = (value: PDFObject) => value instanceof PDFRef && !context.lookup(value);
   const reached = new Set<PDFRef>();
   const stack: PDFObject[] = [Root, Info, Encrypt, ID].filter((o): o is PDFObject => !!o);
   while (stack.length > 0) {
@@ -400,19 +443,19 @@ export function dropUnreachable(doc: PDFDocument): number {
       const target = context.lookup(object);
       if (target) stack.push(target);
     } else if (object instanceof PDFDict) {
-      for (const value of object.values()) stack.push(value);
+      for (const [key, value] of object.entries()) {
+        if (isNowhere(value)) object.delete(key);
+        else stack.push(value);
+      }
     } else if (object instanceof PDFArray) {
-      for (const value of object.asArray()) stack.push(value);
+      object.asArray().forEach((value, i) => {
+        if (isNowhere(value)) object.set(i, PDFNull);
+        else stack.push(value);
+      });
     } else if (object instanceof PDFStream) {
       stack.push(object.dict);
     } else if (object instanceof PDFInvalidObject) {
-      /* Something pdf-lib could not parse and writes back as it was. What it
-         points at is read off its bytes, or it would be left pointing at nothing. */
-      const raw = new Uint8Array(object.sizeInBytes());
-      object.copyBytesInto(raw, 0);
-      for (const [, number, generation] of new TextDecoder('latin1').decode(raw).matchAll(/(?<!\d)(\d{1,10})\s+(\d{1,5})\s+R\b/g)) {
-        stack.push(PDFRef.of(Number(number), Number(generation)));
-      }
+      for (const ref of refsIn(object)) stack.push(ref);
     }
   }
 

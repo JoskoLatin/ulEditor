@@ -12,6 +12,8 @@
  * first (ADR 0005).
  */
 
+import { MAX_URL } from '@uleditor/plugin-sdk';
+
 import type { Rect } from './annotations.js';
 
 /** Where a link leads within the document, as pdf.js hands it over. */
@@ -33,10 +35,6 @@ interface RawLink {
 
 /** More than any page a person made holds; a file built to choke the page holds more. */
 const MAX_LINKS = 2000;
-
-/** Longer than any address somebody means to be followed. A page of links each a
- *  few hundred thousand characters long held the window for seconds per zoom. */
-const MAX_URL = 2048;
 
 /** Hidden and NoView: the file says the link is not on the screen, and pdf.js
  *  hands it over all the same. One of those over a whole page took every click. */
@@ -66,32 +64,6 @@ export function linksFrom(raw: unknown[]): PdfLink[] {
     });
   }
   return out;
-}
-
-/**
- * Whether a click may take the person there: `https`, and nothing in front of
- * the host. `https://github.com@evil.example/` leads to evil.example, and the
- * part before the `@` is there to be read as the site. Rust refuses it as well
- * (`trust::link`); in a browser this is the only place that does.
- */
-export function opensOutside(url: string): boolean {
-  try {
-    const { protocol, username, password } = new URL(url);
-    return protocol === 'https:' && !username && !password;
-  } catch {
-    return false;
-  }
-}
-
-/** An address as it is shown to a person: the site first, and a cut that says it is one. */
-export function describeUrl(url: string): string {
-  const short = url.length > 160 ? `${url.slice(0, 160)}…` : url;
-  try {
-    const { host } = new URL(url);
-    return host ? `${host} — ${short}` : short;
-  } catch {
-    return short;
-  }
 }
 
 /**

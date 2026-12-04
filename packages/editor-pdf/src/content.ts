@@ -16,7 +16,7 @@
  * in the checks under Node.
  */
 
-import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
+import { PDFArray, PDFDict, PDFName, PDFNull, PDFNumber, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
 import type { PDFObject, PDFPage } from 'pdf-lib';
 
 import type { Rect, Rgb } from './annotations.js';
@@ -319,6 +319,8 @@ const OPERANDS = new Map([
   ['Td', 'nn'],
   ['TD', 'nn'],
   ['Tf', '/n'],
+  ['Do', '/'],
+  ['gs', '/'],
   ['Tc', 'n'],
   ['Tw', 'n'],
   ['Tz', 'n'],
@@ -341,6 +343,10 @@ function inStep(operator: string, operands: Token[]): boolean {
       operands.slice(1, -1).every((o) => o.kind === 'string' || o.kind === 'number')
     );
   }
+  // Numbers, and behind them a pattern. With two names readers do not agree which it is.
+  if (operator === 'scn' || operator === 'SCN') {
+    return operands.every((o, i) => o.kind === 'number' || (o.kind === 'name' && i === operands.length - 1));
+  }
   const wanted = OPERANDS.get(operator);
   if (wanted === undefined) return OPERATORS.has(operator);
   const letter = { number: 'n', string: 's', name: '/' } as Partial<Record<Token['kind'], string>>;
@@ -351,6 +357,30 @@ function inStep(operator: string, operands: Token[]): boolean {
 const named = (value: string): PDFName => PDFName.of(value.replace(/#/g, '#23'));
 
 /* ── fonts ───────────────────────────────────────────────────────────── */
+
+/**
+ * The bytes of a stream as they are meant — or an error, where pdf-lib would give
+ * others and not say so.
+ *
+ * It does not undo a predictor, and it does not know the short names of the keys,
+ * which other readers take. Read past, a stream with words in it has none.
+ */
+export function decoded(stream: PDFRawStream): Uint8Array {
+  const { dict } = stream;
+  for (const key of ['F', 'DP', 'FFilter', 'FDecodeParms']) {
+    if (dict.has(PDFName.of(key))) throw new Error(`a stream written with /${key}`);
+  }
+  const raw = dict.lookup(PDFName.of('DecodeParms'));
+  for (const parms of raw instanceof PDFArray ? raw.asArray().map((_, i) => raw.lookup(i)) : [raw]) {
+    if (parms === undefined || parms === PDFNull) continue;
+    if (!(parms instanceof PDFDict)) throw new Error('a stream whose parameters cannot be read');
+    const predictor = parms.lookup(PDFName.of('Predictor'));
+    if (predictor !== undefined && !(predictor instanceof PDFNumber && predictor.asNumber() === 1)) {
+      throw new Error('a stream with a predictor');
+    }
+  }
+  return decodePDFRawStream(stream).decode();
+}
 
 /**
  * What has to be known about a font for its glyphs to be measured.
@@ -470,7 +500,7 @@ function readToUnicode(font: PDFDict): Map<number, string> | null {
   const stream = font.lookup(PDFName.of('ToUnicode'));
   if (!(stream instanceof PDFRawStream)) return null;
   try {
-    return parseToUnicode(decodePDFRawStream(stream).decode());
+    return parseToUnicode(decoded(stream));
   } catch {
     return null;
   }
@@ -863,6 +893,8 @@ export interface PageContent {
   obstacles: Obstacle[];
   /** Marked points (`DP`): properties with no content under them. */
   points: MarkedContent[];
+  /** The fonts that were chosen when something else was drawn, which can go on writing in them. */
+  lent: Map<PDFRawStream, Set<string>>;
 }
 
 interface State {
@@ -1009,7 +1041,6 @@ export function pageContentOrNothing(page: PDFPage, standard?: StandardWidths): 
 export function readPageContent(page: PDFPage, standard?: StandardWidths): PageContent {
   const bytes = contentsOf(page);
   const fonts = readFonts(page.node.Resources(), standard);
-  const xobjects = page.node.Resources()?.lookup(PDFName.of('XObject'));
 
   const tokens = tokenize(bytes);
   const operations: TextOperation[] = [];
@@ -1037,6 +1068,12 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
   let mark: OpenMark | null = null;
   const opened: (OpenMark | null)[] = [];
   const points: MarkedContent[] = [];
+  const lent = new Map<PDFRawStream, Set<string>>();
+  const lend = (to: PDFObject | undefined) => {
+    if (!(to instanceof PDFRawStream) || !state.font) return;
+    const fonts = lent.get(to) ?? new Set<string>();
+    lent.set(to, fonts.add(state.font.name));
+  };
 
   let tm: Matrix = IDENTITY;
   let tlm: Matrix = IDENTITY;
@@ -1052,6 +1089,7 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
      the text it finds is not the text that is drawn. */
   let depth = 0;
   let outOfStep = false;
+  let inText = false;
   let neverChosen = false;
   const drawn = new Map<unknown, boolean>();
   const withText = (object: PDFObject | undefined): boolean => {
@@ -1060,6 +1098,20 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
     return answer;
   };
   if (!imagesEndOnce(bytes, tokens)) obstacles.push({ reason: 'an inline image whose end is not certain' });
+
+  /** What an operator called for by name. One that is there and is not to be had is an obstacle. */
+  const called = (kind: string): PDFObject | undefined => {
+    const word = operands.find((o) => o.kind === 'name');
+    if (word?.kind !== 'name') return undefined;
+    const list = page.node.Resources()?.lookup(PDFName.of(kind));
+    const key = named(word.value);
+    const object = list instanceof PDFDict ? list.lookup(key) : list;
+    if (isUnreadable(object) || (list instanceof PDFDict && list.has(key) && !object)) {
+      obstacles.push({ reason: `${word.value}: a part of the page that cannot be read` });
+      return undefined;
+    }
+    return list instanceof PDFDict ? object : undefined;
+  };
 
   const numbers = () => operands.filter((o) => o.kind === 'number').map((o) => o.value);
 
@@ -1082,10 +1134,14 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
     const values = numbers();
 
     switch (op) {
+      /* Not allowed inside a text object, and where it is done all the same readers
+         do not agree whether the place in the line comes back as well. */
       case 'q':
+        if (inText) outOfStep = true;
         stack.push(cloneState(state));
         break;
       case 'Q': {
+        if (inText) outOfStep = true;
         const previous = stack.pop();
         if (previous) state = previous;
         break;
@@ -1112,9 +1168,7 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
 
       case 'gs': {
         /* A graphics state can choose a font as well, and nothing here follows it. */
-        const states = page.node.Resources()?.lookup(PDFName.of('ExtGState'));
-        const called = operands.find((o) => o.kind === 'name');
-        const chosen = called?.kind === 'name' && states instanceof PDFDict ? states.lookup(named(called.value)) : null;
+        const chosen = called('ExtGState');
         if (chosen instanceof PDFDict && chosen.has(PDFName.of('Font'))) {
           obstacles.push({ reason: 'a font chosen through the graphics state' });
         }
@@ -1126,8 +1180,12 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
       }
 
       case 'BT':
+        inText = true;
         tm = IDENTITY;
         tlm = IDENTITY;
+        break;
+      case 'ET':
+        inText = false;
         break;
 
       case 'Tf': {
@@ -1171,14 +1229,14 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
         break;
       }
       case 'SCN':
-        if (withText(patternOf(page, operands))) obstacles.push({ reason: 'a pattern with text in it' });
+        if (withText(called('Pattern'))) obstacles.push({ reason: 'a pattern with text in it' });
         break;
       case 'g':
       case 'rg':
       case 'k':
       case 'sc':
       case 'scn':
-        if (op === 'scn' && withText(patternOf(page, operands))) obstacles.push({ reason: 'a pattern with text in it' });
+        if (op === 'scn' && withText(called('Pattern'))) obstacles.push({ reason: 'a pattern with text in it' });
         state.fill = colorFrom(op, values, state.fillSpace);
         if (op === 'g') state.fillSpace = '/DeviceGray';
         if (op === 'rg') state.fillSpace = '/DeviceRGB';
@@ -1211,16 +1269,15 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
 
       case 'Do': {
         const name = operands.find((o) => o.kind === 'name');
-        if (name?.kind === 'name' && xobjects instanceof PDFDict) {
-          const target = xobjects.lookup(named(name.value));
-          const dict = target instanceof PDFRawStream ? target.dict : undefined;
-          const subtype = dict?.lookup(PDFName.of('Subtype'));
-          if (dict && subtype instanceof PDFName && subtype.asString() === '/Form') {
-            obstacles.push({
-              reason: `Form XObject ${name.value} — the text inside cannot be seen from here`,
-              box: formBox(dict, state.ctm),
-            });
-          }
+        const target = called('XObject');
+        const dict = target instanceof PDFRawStream ? target.dict : undefined;
+        const subtype = dict?.lookup(PDFName.of('Subtype'));
+        if (name?.kind === 'name' && dict && subtype instanceof PDFName && subtype.asString() === '/Form') {
+          lend(target);
+          obstacles.push({
+            reason: `Form XObject ${name.value} — the text inside cannot be seen from here`,
+            box: formBox(dict, state.ctm),
+          });
         }
         break;
       }
@@ -1310,15 +1367,53 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
 
   if (outOfStep || depth !== 0) obstacles.push({ reason: 'the page is written in a way that cannot be followed' });
 
-  return { bytes, operations, obstacles, points };
+  return { bytes, operations, obstacles, points, lent };
 }
 
-/** The pattern a colour operator was given, if it was given one. */
-function patternOf(page: PDFPage, operands: Token[]): PDFObject | undefined {
-  const called = operands[operands.length - 1];
-  const patterns = page.node.Resources()?.lookup(PDFName.of('Pattern'));
-  if (called?.kind !== 'name' || !(patterns instanceof PDFDict)) return undefined;
-  return patterns.lookup(named(called.value));
+/**
+ * Whether something is there that pdf-lib could not make out. Another reader may,
+ * and draws what it finds in it — so this is never the same as nothing being there.
+ */
+const isUnreadable = (object: PDFObject | undefined): boolean =>
+  object !== undefined && object !== PDFNull && !(object instanceof PDFDict || object instanceof PDFRawStream);
+
+/**
+ * Whether a form writes in the font of whoever draws it: before it has chosen one, or
+ * again after what it chose was taken back. So can what it draws in turn.
+ */
+export function writesInTheGiven(form: PDFRawStream): boolean {
+  const seen = new Set<PDFObject>();
+  const stack: PDFRawStream[] = [form];
+  while (stack.length > 0) {
+    const stream = stack.pop()!;
+    if (seen.has(stream)) continue;
+    seen.add(stream);
+    let tokens: Token[];
+    try {
+      tokens = tokenize(decoded(stream));
+    } catch {
+      return true;
+    }
+    const resources = stream.dict.lookup(PDFName.of('Resources'));
+    const list = resources instanceof PDFDict ? resources.lookup(PDFName.of('XObject')) : undefined;
+    let chosen = false;
+    const before: boolean[] = [];
+    for (const [i, token] of tokens.entries()) {
+      if (token.kind !== 'operator') continue;
+      if (token.value === 'Tf') chosen = true;
+      else if (token.value === 'q') before.push(chosen);
+      else if (token.value === 'Q') chosen = before.pop() ?? chosen;
+      if (chosen) continue;
+      if (['Tj', 'TJ', "'", '"'].includes(token.value)) return true;
+      if (token.value !== 'Do') continue;
+      // With the resources of somebody else, and which those are is not looked for.
+      if (!(list instanceof PDFDict)) return true;
+      const word = tokens[i - 1];
+      const target = word?.kind === 'name' ? list.lookup(named(word.value)) : undefined;
+      if (target instanceof PDFRawStream && target.dict.lookup(PDFName.of('Subtype')) !== PDFName.of('Image')) stack.push(target);
+    }
+  }
+  return false;
 }
 
 /**
@@ -1328,36 +1423,42 @@ function patternOf(page: PDFPage, operands: Token[]): PDFObject | undefined {
  * Not read but looked through for the letters of the operators: they can be written
  * in one way only, so where they are not, no text is. Where they are it may still be
  * the bytes of a picture, and that is taken for text as well.
+ *
+ * What cannot be made out could draw anything. So could what is drawn with the
+ * resources of somebody else: which of them it calls for is not looked for.
  */
 export function mayDrawText(start: PDFObject | undefined): boolean {
   const seen = new Set<PDFObject>();
   const stack: (PDFObject | undefined)[] = [start];
   while (stack.length > 0) {
     const stream = stack.pop();
+    if (isUnreadable(stream)) return true;
     if (!(stream instanceof PDFRawStream) || seen.has(stream)) continue;
     seen.add(stream);
 
     let written: string;
     try {
-      written = new TextDecoder('latin1').decode(decodePDFRawStream(stream).decode());
+      written = new TextDecoder('latin1').decode(decoded(stream));
     } catch {
       return true;
     }
     if (/T[jJ]|['"]/.test(written)) return true;
 
     const resources = stream.dict.lookup(PDFName.of('Resources'));
-    const kept = (kind: string): (PDFObject | undefined)[] | null => {
-      const dict = resources instanceof PDFDict ? resources.lookup(PDFName.of(kind)) : null;
-      return dict instanceof PDFDict ? dict.keys().map((key) => dict.lookup(key)) : null;
+    if (isUnreadable(resources)) return true;
+    if (!(resources instanceof PDFDict) && /Do|scn|SCN|gs/.test(written)) return true;
+    const kept = (kind: string): (PDFObject | undefined)[] => {
+      const list = resources instanceof PDFDict ? resources.lookup(PDFName.of(kind)) : undefined;
+      // A list that cannot be made out is handed on as one thing that cannot.
+      return list instanceof PDFDict ? list.keys().map((key) => list.lookup(key)) : [list];
     };
-    const objects = kept('XObject');
-    // What it draws is then the page's, and which one that is is not looked for.
-    if (!objects && /Do/.test(written)) return true;
-    for (const object of objects ?? []) {
-      if (object instanceof PDFRawStream && String(object.dict.lookup(PDFName.of('Subtype'))) === '/Form') stack.push(object);
+    for (const object of kept('XObject')) {
+      const picture = object instanceof PDFRawStream && String(object.dict.lookup(PDFName.of('Subtype'))) !== '/Form';
+      if (!picture) stack.push(object);
     }
-    stack.push(...(kept('Pattern') ?? []));
-    for (const state of kept('ExtGState') ?? []) {
+    for (const pattern of kept('Pattern')) stack.push(pattern);
+    for (const state of kept('ExtGState')) {
+      if (isUnreadable(state)) return true;
       const mask = state instanceof PDFDict ? state.lookup(PDFName.of('SMask')) : null;
       if (mask instanceof PDFDict) stack.push(mask.lookup(PDFName.of('G')));
     }
@@ -1418,22 +1519,25 @@ function formBox(dict: PDFDict, ctm: Matrix): Rect | undefined {
 }
 
 /**
- * The bytes of a page's content stream.
+ * The bytes of a page's content stream — and an error where a part of it cannot be
+ * had. Read as empty it would be a page with less on it than is drawn.
  *
  * `/Contents` may also be an array of streams read as one; they are joined with a
  * newline, because an operator must not be broken across the boundary.
  */
 export function contentsOf(page: PDFPage): Uint8Array {
-  const contents = page.node.Contents();
+  const contents = page.node.lookup(PDFName.of('Contents'));
   const pieces: Uint8Array[] = [];
 
-  const push = (value: unknown) => {
-    if (value instanceof PDFRawStream) pieces.push(decodePDFRawStream(value).decode());
+  const push = (value: PDFObject | undefined) => {
+    if (value === PDFNull) return;
+    if (!(value instanceof PDFRawStream)) throw new Error('a part of the page is not a stream');
+    pieces.push(decoded(value));
   };
 
   if (contents instanceof PDFArray) {
     for (let i = 0; i < contents.size(); i++) push(contents.lookup(i));
-  } else {
+  } else if (page.node.has(PDFName.of('Contents'))) {
     push(contents);
   }
 

@@ -29,6 +29,7 @@ import {
   attachedTo,
   coveredByOwnText,
   detach,
+  dropPictures,
   dropReplacements,
   dropUnreachable,
   linksLeadingTo,
@@ -38,11 +39,13 @@ import {
 } from './attached.js';
 import {
   pageContentOrNothing,
+  writesInTheGiven,
   type Glyph,
   type MarkedContent,
   type Obstacle,
   type TextOperation,
 } from './content.js';
+import { forgetFonts, hasAttachments } from './pages.js';
 import { adjustmentFor, hexOf, replaceContents, round, splice } from './stream.js';
 import type { StandardWidths } from './text.js';
 
@@ -81,6 +84,8 @@ export interface RedactionResult {
   sameAddress: number;
   /** Where else in the document words that were removed are still written. */
   elsewhere: Elsewhere[];
+  /** Whether the document carries files, which can say the same and are not looked into. */
+  attachments: boolean;
   /** The pages that could not be cleaned, with the reason. */
   refused: { page: number; reason: string }[];
 }
@@ -297,7 +302,7 @@ export async function applyRedactions(
   standard?: StandardWidths,
 ): Promise<RedactionResult> {
   if (redactions.length === 0) {
-    return { bytes: source, removed: 0, detached: 0, sameAddress: 0, elsewhere: [], refused: [] };
+    return { bytes: source, removed: 0, detached: 0, sameAddress: 0, elsewhere: [], attachments: false, refused: [] };
   }
 
   const doc = await PDFDocument.load(source, { ignoreEncryption: true });
@@ -314,6 +319,8 @@ export async function applyRedactions(
   let removed = 0;
   let detached = 0;
   let changed = false;
+  /** The pages text was taken out of for good, and not only written anew, with the fonts still written in. */
+  const emptied = new Map<PDFPage, Set<string>>();
   /** What the structure tree may still say in words: content by page, and annotations. */
   const gone = { content: new Map<PDFRef, Set<number>>(), annotations: new Set<PDFRef>() };
   const addresses = new Set<string>();
@@ -348,6 +355,7 @@ export async function applyRedactions(
     const marks = new Set<MarkedContent>();
     const centres: Point[] = [];
     const erased: { glyph: Glyph; operation: TextOperation }[] = [];
+    const written = new Set<string>();
 
     for (const operation of content.operations) {
       const doomed = new Set<Glyph>();
@@ -361,6 +369,8 @@ export async function applyRedactions(
           erased.push({ glyph, operation });
         }
       }
+      const stays = operation.parts.some((part) => part.kind === 'glyphs' && part.glyphs.some((glyph) => !doomed.has(glyph)));
+      if (stays) written.add(operation.font.name);
       if (doomed.size === 0) continue;
 
       removed += doomed.size;
@@ -381,6 +391,10 @@ export async function applyRedactions(
     }
 
     if (edits.length === 0) continue;
+    if (erased.length > 0) {
+      for (const [form, fonts] of content.lent) if (writesInTheGiven(form)) for (const font of fonts) written.add(font);
+      emptied.set(page, written);
+    }
     for (const word of wordsOf(erased)) words.add(word);
     /* A marked point has no content to be found by, so on a page that lost text
        none of them keeps words. */
@@ -407,15 +421,27 @@ export async function applyRedactions(
   }
 
   if (!changed) {
-    return { bytes: source, removed, detached, sameAddress: 0, elsewhere: [], refused };
+    return { bytes: source, removed, detached, sameAddress: 0, elsewhere: [], attachments: false, refused };
   }
 
   scrubStructure(doc, gone.content, gone.annotations);
   const sameAddress = linksLeadingTo(doc, addresses);
   const elsewhere = wordsElsewhere(doc, words);
+  if (emptied.size > 0) {
+    dropPictures(doc);
+    forgetFonts(doc, emptied);
+  }
   dropUnreachable(doc);
 
-  return { bytes: await doc.save({ useObjectStreams: false }), removed, detached, sameAddress, elsewhere, refused };
+  return {
+    bytes: await doc.save({ useObjectStreams: false }),
+    removed,
+    detached,
+    sameAddress,
+    elsewhere,
+    attachments: emptied.size > 0 && hasAttachments(doc),
+    refused,
+  };
 }
 
 /** What is said about removed words the document still has somewhere else. */

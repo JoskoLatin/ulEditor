@@ -18,6 +18,7 @@ import {
   PDFDict,
   PDFDocument,
   PDFHexString,
+  PDFInvalidObject,
   PDFName,
   PDFRawStream,
   PDFString,
@@ -511,6 +512,12 @@ const overArea = (subtype, looks) => (pdf, one) =>
   one.node.set(PDFName.of('Annots'), pdf.context.obj([pdf.context.register(pdf.context.obj({ Type: 'Annot', Subtype: subtype, Rect: [60, 145, 170, 165], ...(looks ? { AP: looks(pdf) } : {}) }))]));
 const formWith = (pdf, stream, resources = {}) =>
   pdf.context.register(pdf.context.stream(stream, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 300, 200], Resources: resources }));
+/** Something pdf-lib cannot make out, and pdf.js can. */
+const broken = (pdf, stream, dict) =>
+  pdf.context.register(PDFInvalidObject.of(encode(`<<${dict}/Length ${stream.length}/Broken abc>>\nstream\n${stream}\nendstream`)));
+const BROKEN_FORM = '/Type/XObject/Subtype/Form/BBox[0 0 300 200]';
+const TILE = { Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 9, 9], XStep: 9, YStep: 9 };
+const offering = (kind, entries) => (pdf, one) => one.node.Resources().set(PDFName.of(kind), pdf.context.obj(entries(pdf)));
 const inPattern = (pdf, one) =>
   one.node.Resources().set(PDFName.of('Pattern'), pdf.context.obj({ P1: pdf.context.register(pdf.context.stream('/X Do', { Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 9, 9], XStep: 9, YStep: 9, Resources: { XObject: { X: formWith(pdf, LINE) } } })) }));
 for (const [what, bytes, rect = wholePage.rect] of [
@@ -536,6 +543,19 @@ for (const [what, bytes, rect = wholePage.rect] of [
   ['a shape that draws words over it', await withContent(LINE, overArea('Square', (pdf) => ({ N: formWith(pdf, LINE) })))],
   ['the same, one look of several', await withContent(LINE, overArea('Caret', (pdf) => ({ N: { On: formWith(pdf, LINE) } })))],
   ['a font chosen through the graphics state', await withContent(`/G0 gs ${LINE}`, (pdf, one) => one.node.Resources().set(PDFName.of('ExtGState'), pdf.context.obj({ G0: { Font: [one.node.Resources().lookup(PDFName.of('Font')).get(PDFName.of('F1')), 12] } })))],
+  ['a page whose only stream cannot be made out', await withContent(LINE, (pdf, one) => one.node.set(PDFName.of('Contents'), broken(pdf, LINE, '')))],
+  ['one stream of two that cannot', await withContent(LINE, (pdf, one) => one.node.set(PDFName.of('Contents'), pdf.context.obj([one.node.get(PDFName.of('Contents')), broken(pdf, LINE, '')])))],
+  ['a form that cannot be made out', await withContent(`/X Do ${LINE}`, offering('XObject', (pdf) => ({ X: broken(pdf, LINE, BROKEN_FORM) })))],
+  ['a list of them that cannot', await withContent(`/X Do ${LINE}`, (pdf, one) => one.node.Resources().set(PDFName.of('XObject'), pdf.context.register(PDFInvalidObject.of(encode('<</X 4 0 R/Broken abc>>')))))],
+  ['a graphics state that cannot', await withContent(`/G0 gs ${LINE}`, offering('ExtGState', (pdf) => ({ G0: pdf.context.register(PDFInvalidObject.of(encode('<</ca 1/Broken abc>>'))) })))],
+  ['a pattern that cannot', await withContent(`/Pattern cs /P1 scn 0 0 9 9 re f ${LINE}`, offering('Pattern', (pdf) => ({ P1: broken(pdf, LINE, '/PatternType 1') })))],
+  ['a look that cannot', await withContent(LINE, overArea('Square', (pdf) => ({ N: broken(pdf, LINE, BROKEN_FORM) })))],
+  ['a look that draws with something that cannot', await withContent(LINE, overArea('Square', (pdf) => ({ N: formWith(pdf, '/Y Do', { XObject: { Y: broken(pdf, LINE, BROKEN_FORM) } }) })))],
+  ['a pattern called for by the second of two names', await withContent(`/Pattern cs /None /P1 scn 0 0 9 9 re f ${LINE}`, inPattern)],
+  ['a pattern that says something else once a predictor is undone', await withContent(`/Pattern cs /P1 scn 0 0 9 9 re f ${LINE}`, offering('Pattern', (pdf) => ({ P1: pdf.context.register(pdf.context.stream('0 0 9 9 re f', { ...TILE, Resources: {}, DecodeParms: [null, { Predictor: 12 }] })) })))],
+  ['a look packed under the short name of the key', await withContent(LINE, overArea('Square', (pdf) => ({ N: pdf.context.register(pdf.context.stream('packed', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 300, 200], Resources: {}, F: 'FlateDecode' })) })))],
+  ['a pattern that draws with a pattern of the page', await withContent(`/Pattern cs /P1 scn 0 0 9 9 re f ${LINE}`, offering('Pattern', (pdf) => ({ P1: pdf.context.register(pdf.context.stream('/Pattern cs /P2 scn 0 0 9 9 re f', TILE)), P2: pdf.context.register(pdf.context.stream(LINE, TILE)) })))],
+  ['the place in a line kept inside a text object', await withContent(`BT /F1 12 Tf 30 150 Td q 0 -100 Td (x) Tj Q (${SECRET}) Tj ET`)],
   ['text in a font never chosen', await withContent(`BT 30 150 Td (${SECRET}) Tj ET`)],
   ['a form field over it', await withContent(LINE, overArea('Widget'))],
   ['a text box over it', await withContent(LINE, overArea('FreeText'))],
@@ -555,6 +575,9 @@ check('an ordinary inline picture stands in nobody’s way', pictureFine.refused
 for (const [what, bytes] of [
   ['a shape with a picture of its own that has no words', await withContent(LINE, overArea('Square', (pdf) => ({ N: formWith(pdf, '0 0 9 9 re S') })))],
   ['a mask with no words', await withContent(`/G0 gs ${LINE}`, (pdf, one) => one.node.Resources().set(PDFName.of('ExtGState'), pdf.context.obj({ G0: { SMask: { S: 'Alpha', G: formWith(pdf, '0 0 9 9 re f') } } })))],
+  ['a pattern with resources of its own and no words', await withContent(`/Pattern cs /P1 scn 0 0 9 9 re f ${LINE}`, offering('Pattern', (pdf) => ({ P1: pdf.context.register(pdf.context.stream('/Cs1 cs 0 scn 0 0 9 9 re f', { ...TILE, Resources: {} })) })))],
+  ['a place kept around a text object', await withContent(`q q ${LINE} Q Q BT ET q Q`)],
+  ['a name that calls for nothing', await withContent(`/None Do /None gs ${LINE}`)],
   ['two ordinary pictures', await withContent(`BI /W 1 /H 4 /BPC 8 /CS /G ID abcd EI ${LINE} BI /W 1 /H 4 /BPC 8 /CS /G ID abcd\nEI`)],
 ]) {
   const done = await applyRedactions(bytes, [wholePage], standard);
@@ -646,6 +669,68 @@ const titled = await withContent(LINE, (pdf) => {
   pdf.context.assign(outline, pdf.context.obj({ First: { Title: PDFHexString.fromText(SECRET), Parent: outline } }));
   pdf.catalog.set(PDFName.of('Outlines'), outline);
 });
+/* Programs for layout put a picture of the first page into what the document says of itself. */
+for (const [what, said, stays] of [['with a picture in it', '<xmp:Thumbnails>…</xmp:Thumbnails>', false], ['in words alone', '<dc:title>…</dc:title>', true]]) {
+  const about = await withContent(LINE, (pdf) => pdf.catalog.set(PDFName.of('Metadata'), pdf.context.register(pdf.context.stream(said, { Type: 'Metadata', Subtype: 'XML' }))));
+  const aboutDone = await PDFDocument.load((await applyRedactions(about, [wholePage], standard)).bytes);
+  check(`metadata ${what} ${stays ? 'stays' : 'goes'}`, aboutDone.catalog.has(PDFName.of('Metadata')) === stays);
+}
+
+/* A font has the letters written in it and a table that says which. One nothing is
+   written in any more goes; the page goes on choosing it, so something has to be there. */
+{
+  const table = (pdf, says) => pdf.context.register(pdf.context.stream(`1 beginbfchar <01> <0041> endbfchar % ${says}`));
+  const own = (pdf, says) => ({ Type: 'Font', Subtype: 'Type1', BaseFont: 'Helvetica', ToUnicode: table(pdf, says) });
+  const inFonts = await withContent(
+    `BT /Own 12 Tf 30 150 Td (${SECRET}) Tj /Direct 12 Tf 0 -2 Td (${SECRET}) Tj /Both 12 Tf 0 -2 Td (${SECRET}) Tj 0 -60 Td (stays) Tj ET /X Do`,
+    (pdf, one) => {
+      const fonts = one.node.Resources().lookup(PDFName.of('Font'));
+      const set = (key, value) => fonts.set(PDFName.of(key), value);
+      set('Own', pdf.context.register(pdf.context.obj(own(pdf, 'OWN'))));
+      set('Direct', pdf.context.obj(own(pdf, 'DIRECT')));
+      set('Both', pdf.context.register(pdf.context.obj(own(pdf, 'BOTH'))));
+      const inForm = pdf.context.register(pdf.context.obj(own(pdf, 'INFORM')));
+      set('InForm', inForm);
+      const form = pdf.context.register(pdf.context.stream('BT /InForm 9 Tf (x) Tj ET', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 9, 9] }));
+      one.node.Resources().set(PDFName.of('XObject'), pdf.context.obj({ X: form }));
+    },
+  );
+  const area = { id: 'font', page: 1, rect: { x: 20, y: 140, width: 270, height: 30 } };
+  const fontsDone = await applyRedactions(inFonts, [area], standard);
+  const left = await everythingIn(fontsDone.bytes);
+  check(
+    'the font only the deleted text was in goes, and the others stay',
+    fontsDone.removed === 3 * SECRET.length && ['OWN', 'DIRECT'].every((w) => count(left, w) === 0) && ['BOTH', 'INFORM'].every((w) => count(left, w) === 1),
+    JSON.stringify(fontsDone.refused),
+  );
+
+  /* A form that chooses no font writes in the one the page had chosen, and so does one
+     that puts its own back. */
+  const lent = await withContent(
+    `BT /Lent 12 Tf 30 150 Td (${SECRET}) Tj ET /Outer Do BT /Not 12 Tf 30 150 Td (${SECRET}) Tj ET /Chooses Do`,
+    (pdf, one) => {
+      const form = (content, XObject) =>
+        pdf.context.register(
+          pdf.context.stream(content, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 9, 9], Resources: XObject ? { XObject } : {} }),
+        );
+      const fonts = one.node.Resources().lookup(PDFName.of('Font'));
+      for (const key of ['Lent', 'Not']) fonts.set(PDFName.of(key), pdf.context.register(pdf.context.obj(own(pdf, key.toUpperCase()))));
+      const inner = form('q BT /F 9 Tf (x) Tj ET Q BT (x) Tj ET');
+      one.node.Resources().set(PDFName.of('XObject'), pdf.context.obj({ Outer: form('/Inner Do', { Inner: inner }), Chooses: form("BT /F 9 Tf (it's) Tj ET") }));
+    },
+  );
+  const lentDone = await applyRedactions(lent, [area], standard);
+  const lentLeft = await everythingIn(lentDone.bytes);
+  check(
+    'a font stays that something drawn from the page writes in without choosing it',
+    lentDone.removed === 2 * SECRET.length && count(lentLeft, 'LENT') === 1 && count(lentLeft, 'NOT') === 0,
+    JSON.stringify([lentDone.refused, count(lentLeft, 'LENT'), count(lentLeft, 'NOT')]),
+  );
+
+  const again = await applyRedactions(fontsDone.bytes, [{ id: 'again', page: 1, rect: { x: 20, y: 60, width: 270, height: 40 } }], standard);
+  check('and text can be deleted from that page again', again.refused.length === 0 && again.removed === 5, again.refused[0]?.reason ?? `${again.removed}`);
+}
+
 const titledDone = await applyRedactions(titled, [wholePage], standard);
 check('words still in the title and in a bookmark are said', titledDone.elsewhere.join() === 'properties,bookmarks' && elsewhereWarning(titledDone.elsewhere).length === 1, titledDone.elsewhere.join());
 const short = await applyRedactions(

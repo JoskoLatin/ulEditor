@@ -11,6 +11,8 @@ import { PDFDocument, degrees } from 'pdf-lib';
 import { t } from '@uleditor/i18n';
 
 import { dropImported, missingGlyphWarning, writeAnnotations, type Annotation } from './annotations.js';
+import { dropUnreachable } from './attached.js';
+import { arrangePages, forgetPages, hasAttachments, keepOnlyPages, pinDestinations } from './pages.js';
 import {
   applyRedactions,
   elsewhereWarning,
@@ -84,33 +86,64 @@ export function describePlan(plan: PagePlan[], pageCount: number): string[] {
   return changes;
 }
 
-/** Whether the page order changed (rather than merely being cut short at the end). */
-function isReordered(plan: PagePlan[]): boolean {
-  for (let i = 1; i < plan.length; i++) {
-    if (plan[i]!.source < plan[i - 1]!.source) return true;
-  }
-  return false;
-}
-
 export interface SaveDocumentResult {
   bytes: Uint8Array;
   /** Features of the source document this write could not preserve. */
   lost: string[];
+  /** Whether text marked for deletion is still in it. `lost` says on which pages. */
+  refused: boolean;
 }
 
 /**
- * Writes the document according to the plan, with its annotations.
+ * Puts the pages of the document as the plan has them — rotated, in order, and the
+ * deleted ones out of the file.
  *
- * Two paths, on purpose:
- *
- * - **Rotation and deletion** are performed on the source document. Everything
- *   that is none of our business — outlines, forms, metadata, attachments —
- *   stays untouched.
- * - **Reordering** requires copying pages into a new document, because a PDF
- *   page tree can be nested and rewriting it by hand is not safe. The cost is
- *   losing what lives outside the pages themselves, so that is reported to the
- *   caller rather than lost quietly.
+ * Everything is done on the source document, so what is none of our business —
+ * bookmarks, forms, metadata, attachments — stays. `alone` is for pages taken out
+ * into a file of their own, where it does not.
  */
+async function carryOut(
+  source: Uint8Array,
+  plan: PagePlan[],
+  pageCount: number,
+  alone: boolean,
+): Promise<{ bytes: Uint8Array; lost: string[] }> {
+  const doc = await PDFDocument.load(source, { ignoreEncryption: true });
+  const pages = doc.getPages();
+  // Counted differently than on screen, a number would mean another page.
+  if (pages.length !== pageCount) throw new Error(t('The pages of this document cannot be told apart.'));
+
+  const kept = plan.map((entry) => pages[entry.source - 1]!);
+  plan.forEach((entry, i) => {
+    if (entry.rotate === 0) return;
+    const page = kept[i]!;
+    page.setRotation(degrees((page.getRotation().angle + entry.rotate) % 360));
+  });
+
+  const lost: string[] = [];
+  const whole = new Set(plan.map((entry) => entry.source)).size === pageCount;
+  const inOrder = plan.every((entry, i) => i === 0 || entry.source > plan[i - 1]!.source);
+
+  if (!whole || !inOrder || alone) arrangePages(doc, kept);
+  if (alone) keepOnlyPages(doc, kept);
+
+  if (!whole || alone) {
+    if (!forgetPages(doc, kept, pages)) {
+      lost.push(t('Something from the deleted pages may still be in the file: a part of it cannot be read.'));
+    }
+    if (hasAttachments(doc)) lost.push(attachmentsStay());
+  } else if (!inOrder) {
+    pinDestinations(doc, kept, pages);
+    dropUnreachable(doc);
+  }
+
+  return { bytes: await doc.save({ useObjectStreams: false }), lost };
+}
+
+/** Said where something was taken out: often enough it is the document this was made from. */
+const attachmentsStay = () => t('The files attached to this document stay in it as they were.');
+
+/** Writes the document according to the plan, with its annotations. */
 export async function saveDocument(
   source: Uint8Array,
   plan: PagePlan[],
@@ -122,95 +155,59 @@ export async function saveDocument(
   redactions: Redaction[] = [],
   /** Annotations the file was opened with that were since edited or deleted, by pdf.js id. */
   dropped: readonly string[] = [],
+  /** For pages taken out into a file of their own: the number each has on screen. */
+  alone?: readonly number[],
 ): Promise<SaveDocumentResult> {
   const lost: string[] = [];
 
   /*
    * The annotations that were edited or deleted go first, while the objects still
-   * have the numbers pdf.js read them by — copying pages for a new order renumbers
-   * everything. And before the redaction, which refuses an area a text box lies
-   * over: one the person has deleted no longer does.
+   * have the numbers pdf.js read them by. And before the redaction, which refuses
+   * an area a text box lies over: one the person has deleted no longer does.
    */
   source = await dropImported(source, dropped);
 
+  const untouched = isIdentity(plan, pageCount) && !alone;
+  if (!untouched) {
+    const carried = await carryOut(source, plan, pageCount, !!alone);
+    source = carried.bytes;
+    lost.push(...carried.lost);
+  }
+
   /*
-   * Then the redaction, over the source pages: the areas were recorded against
-   * what the user saw, before the plan reorders or deletes them.
+   * Then the redaction, on the pages that are left. The areas were marked on the
+   * source pages, so each goes along to where its page is now; the area itself is
+   * in the page's own space, which neither an order nor a rotation changes. One on
+   * a deleted page has nothing left to do — and nothing to be refused for.
    */
+  const positions = pageMapOf(plan);
   const cleaned = await applyRedactions(
     source,
-    redactions,
+    redactions.flatMap((redaction) => {
+      const position = positions.get(redaction.page);
+      return position === undefined ? [] : [{ ...redaction, page: position + 1 }];
+    }),
     // The metrics of the standard fonts come from the same font we write with.
     loadFont && redactions.length > 0 ? await standardWidths(loadFont) : undefined,
   );
   lost.push(
-    ...refusalWarning(cleaned.refused),
+    ...refusalWarning(cleaned.refused.map((r) => ({ ...r, page: alone?.[r.page - 1] ?? r.page }))),
     ...sameAddressWarning(cleaned.sameAddress),
     ...elsewhereWarning(cleaned.elsewhere),
   );
-  source = cleaned.bytes;
-
-  if (isIdentity(plan, pageCount)) {
-    const { bytes, missingGlyphs } = await writeAnnotations(
-      source,
-      annotations,
-      undefined,
-      loadFont,
-    );
-    return { bytes, lost: [...lost, ...missingGlyphWarning(missingGlyphs)] };
-  }
-
-  let working: Uint8Array;
-
-  if (isReordered(plan)) {
-    const original = await PDFDocument.load(source, { ignoreEncryption: true });
-    const rebuilt = await PDFDocument.create();
-
-    const copied = await rebuilt.copyPages(
-      original,
-      plan.map((entry) => entry.source - 1),
-    );
-    copied.forEach((page, index) => {
-      const entry = plan[index]!;
-      if (entry.rotate !== 0) {
-        page.setRotation(degrees((page.getRotation().angle + entry.rotate) % 360));
-      }
-      rebuilt.addPage(page);
-    });
-
-    // Metadata is carried over by hand; the rest outside the pages is lost.
-    rebuilt.setTitle(original.getTitle() ?? '');
-    rebuilt.setAuthor(original.getAuthor() ?? '');
-    rebuilt.setSubject(original.getSubject() ?? '');
-
-    lost.push(t('Reordering pages does not preserve bookmarks, forms or attachments.'));
-    working = await rebuilt.save({ useObjectStreams: false });
-  } else {
-    // Rotations and deletions only — done on the original, without loss.
-    const doc = await PDFDocument.load(source, { ignoreEncryption: true });
-    const keep = new Set(plan.map((entry) => entry.source));
-
-    for (const entry of plan) {
-      if (entry.rotate === 0) continue;
-      const page = doc.getPage(entry.source - 1);
-      page.setRotation(degrees((page.getRotation().angle + entry.rotate) % 360));
-    }
-
-    // Deletion runs backwards so the indices do not shift underfoot.
-    for (let i = pageCount; i >= 1; i--) {
-      if (!keep.has(i)) doc.removePage(i - 1);
-    }
-
-    working = await doc.save({ useObjectStreams: false });
-  }
+  if (cleaned.attachments && !lost.includes(attachmentsStay())) lost.push(attachmentsStay());
 
   const { bytes, missingGlyphs } = await writeAnnotations(
-    working,
+    cleaned.bytes,
     annotations,
-    pageMapOf(plan),
+    untouched ? undefined : positions,
     loadFont,
   );
-  return { bytes, lost: [...lost, ...missingGlyphWarning(missingGlyphs)] };
+  return {
+    bytes,
+    lost: [...lost, ...missingGlyphWarning(missingGlyphs)],
+    refused: cleaned.refused.length > 0,
+  };
 }
 
 /* ── merging and extracting ──────────────────────────────────────────── */
@@ -260,33 +257,37 @@ export async function mergeInto(
  * Extracts a subset of pages into a new document. The source stays untouched —
  * hence "extract" rather than "split": nobody wants their document halved on
  * disk because they wanted three pages out of it.
+ *
+ * They go out as they are on screen, and not as they were in the file: text that
+ * was deleted from them is not in the new one either. Where it cannot be removed
+ * no file is made. This one is made to be sent.
  */
 export async function extractPages(
   source: Uint8Array,
   plan: PagePlan[],
   positions: number[],
-): Promise<Uint8Array> {
-  const wanted = [...new Set(positions)].sort((a, b) => a - b);
-  const entries = wanted.map((position) => plan[position - 1]).filter((e): e is PagePlan => !!e);
+  annotations: Annotation[],
+  pageCount: number,
+  loadFont?: FontLoader,
+  redactions: Redaction[] = [],
+  dropped: readonly string[] = [],
+): Promise<SaveDocumentResult> {
+  const wanted = [...new Set(positions)].filter((position) => plan[position - 1]).sort((a, b) => a - b);
+  const entries = wanted.map((position) => plan[position - 1]!);
   if (entries.length === 0) throw new Error(t('No page selected.'));
 
-  const original = await PDFDocument.load(source, { ignoreEncryption: true });
-  const out = await PDFDocument.create();
-
-  const copied = await out.copyPages(
-    original,
-    entries.map((entry) => entry.source - 1),
+  const result = await saveDocument(
+    source,
+    entries,
+    annotations,
+    pageCount,
+    loadFont,
+    redactions,
+    dropped,
+    wanted,
   );
-  copied.forEach((page, index) => {
-    const entry = entries[index]!;
-    if (entry.rotate !== 0) {
-      page.setRotation(degrees((page.getRotation().angle + entry.rotate) % 360));
-    }
-    out.addPage(page);
-  });
-
-  out.setTitle(original.getTitle() ?? '');
-  return out.save({ useObjectStreams: false });
+  if (result.refused) throw new Error(result.lost.join(' '));
+  return result;
 }
 
 /** `1-3, 7, 10-12` → `[1,2,3,7,10,11,12]`, clamped to the pages that exist. */
