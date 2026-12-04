@@ -64,6 +64,12 @@
   padding: 0;
 }
 
+/* Whatever height a document gives to something in it, it is a height among its own:
+   the edges for turning the page stay above all of it. */
+.ul-read-flow {
+  isolation: isolate;
+}
+
 .ul-read[data-flow='scroll'] .ul-read-flow,
 .ul-read:not([data-flow]) .ul-read-flow {
   max-width: var(--book-measure, 78ch);

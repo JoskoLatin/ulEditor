@@ -221,6 +221,9 @@ jobs:
           # a document without a fence must not pay for it. The network is
           # watched for that, so this cannot be checked without a browser either.
           node tools/verify-mermaid.mjs --url http://localhost:5273
+          # Markdown, a diagram and a chapter of a book, each with everything a
+          # hostile file would try to run: nothing of it may be in the page.
+          node tools/verify-sanitizer.mjs --url http://localhost:5273
           # Printing: the sheets an editor draws, and nothing of the program,
           # laid out for paper by Chromium's own print path.
           node tools/verify-print.mjs --url http://localhost:5273

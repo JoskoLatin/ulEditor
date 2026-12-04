@@ -56,7 +56,10 @@
   background: var(--accent);
 }
 
+/* What the document places, it places in here. Fixed and see-through over the whole
+   window, a link in it took every click on the menus, and opened. */
 .ul-md-preview {
+  contain: paint;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;

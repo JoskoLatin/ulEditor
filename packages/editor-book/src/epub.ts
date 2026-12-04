@@ -223,7 +223,8 @@ function buildBody(
 
   const body = document.createElement('div');
   body.className = 'ul-book-chapter';
-  body.appendChild(fragment);
+  // Null for a chapter that is a frameset. One of those is no reason not to open the book.
+  if (fragment) body.appendChild(fragment);
 
   const base = dirname(chapterPath);
 
