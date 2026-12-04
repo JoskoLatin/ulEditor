@@ -11,7 +11,13 @@ import { PDFDocument, degrees } from 'pdf-lib';
 import { t } from '@uleditor/i18n';
 
 import { dropImported, missingGlyphWarning, writeAnnotations, type Annotation } from './annotations.js';
-import { applyRedactions, refusalWarning, type Redaction } from './redact.js';
+import {
+  applyRedactions,
+  elsewhereWarning,
+  refusalWarning,
+  sameAddressWarning,
+  type Redaction,
+} from './redact.js';
 import { standardWidths, type FontLoader } from './text.js';
 
 export interface PagePlan {
@@ -120,7 +126,15 @@ export async function saveDocument(
   const lost: string[] = [];
 
   /*
-   * Redaction goes first, over the source pages: the areas were recorded against
+   * The annotations that were edited or deleted go first, while the objects still
+   * have the numbers pdf.js read them by — copying pages for a new order renumbers
+   * everything. And before the redaction, which refuses an area a text box lies
+   * over: one the person has deleted no longer does.
+   */
+  source = await dropImported(source, dropped);
+
+  /*
+   * Then the redaction, over the source pages: the areas were recorded against
    * what the user saw, before the plan reorders or deletes them.
    */
   const cleaned = await applyRedactions(
@@ -129,11 +143,12 @@ export async function saveDocument(
     // The metrics of the standard fonts come from the same font we write with.
     loadFont && redactions.length > 0 ? await standardWidths(loadFont) : undefined,
   );
-  lost.push(...refusalWarning(cleaned.refused));
-  /* Then the annotations that were edited or deleted, while the objects still
-     have the numbers pdf.js read them by — copying pages for a new order
-     renumbers everything. */
-  source = await dropImported(cleaned.bytes, dropped);
+  lost.push(
+    ...refusalWarning(cleaned.refused),
+    ...sameAddressWarning(cleaned.sameAddress),
+    ...elsewhereWarning(cleaned.elsewhere),
+  );
+  source = cleaned.bytes;
 
   if (isIdentity(plan, pageCount)) {
     const { bytes, missingGlyphs } = await writeAnnotations(

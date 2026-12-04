@@ -10,20 +10,36 @@
  * space they occupied is made up with an offset in the `TJ` array — so the rest
  * of the line stays exactly where it was.
  *
+ * The words are also written where nobody sees them — the address of the link over
+ * them, the text a reader copies in place of the glyphs, objects left behind by an
+ * earlier save. Those go with them; [`attached.ts`](./attached.ts) knows where.
+ *
  * When it cannot be guaranteed that everything was removed, nothing is changed
  * and the reason is reported. A redaction that quietly misses part of the text
  * is worse than none at all: the user believes the job is done and sends the
  * document on.
  */
 
-import { PDFDocument } from 'pdf-lib';
-import type { PDFPage } from 'pdf-lib';
+import { PDFDocument, PDFName } from 'pdf-lib';
+import type { PDFPage, PDFRef } from 'pdf-lib';
 import { t } from '@uleditor/i18n';
 
-import type { Rect } from './annotations.js';
+import type { Point, Rect } from './annotations.js';
+import {
+  attachedTo,
+  coveredByOwnText,
+  detach,
+  dropReplacements,
+  dropUnreachable,
+  linksLeadingTo,
+  scrubStructure,
+  wordsElsewhere,
+  type Elsewhere,
+} from './attached.js';
 import {
   pageContentOrNothing,
   type Glyph,
+  type MarkedContent,
   type Obstacle,
   type TextOperation,
 } from './content.js';
@@ -59,6 +75,12 @@ export interface RedactionResult {
   bytes: Uint8Array;
   /** How many glyphs were actually removed. */
   removed: number;
+  /** How many links and highlights went with them. */
+  detached: number;
+  /** How many links still lead to an address that went with a removed one. */
+  sameAddress: number;
+  /** Where else in the document words that were removed are still written. */
+  elsewhere: Elsewhere[];
   /** The pages that could not be cleaned, with the reason. */
   refused: { page: number; reason: string }[];
 }
@@ -89,6 +111,18 @@ function covers(rect: Rect, box: Rect): boolean {
   const y = box.y + box.height / 2;
   return x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height;
 }
+
+const centreOf = (box: Rect): Point => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 });
+
+/**
+ * The areas whose links go too.
+ *
+ * Not where a line is only written anew: the link and the highlight over it are
+ * meant to stay, as they do when the line is retyped in the document's own font.
+ * That is editing, and what it promises is the new line and not the end of the old.
+ */
+const clearing = (redactions: { rect: Rect; replaced?: boolean }[]): Rect[] =>
+  redactions.filter((r) => !r.replaced).map((r) => r.rect);
 
 /**
  * Rewrites one operator without the removed glyphs.
@@ -155,6 +189,56 @@ function rewrite(operation: TextOperation, doomed: Set<Glyph>): string {
   }
 }
 
+/**
+ * What stands in the way on this page before its content is even read.
+ *
+ * An encrypted document is read here without its key. Its streams are noise, or —
+ * where they were not packed — a page with no text on it, and a page with no text
+ * is one whose deletion succeeds.
+ *
+ * `rects` are the areas to be cleared. A line written anew is not asked about what
+ * lies over it: the new one is drawn all the same, and refusing the old one would
+ * leave both.
+ */
+function outOfReach(page: PDFPage, rects: Rect[], gone?: ReadonlySet<string>): string | null {
+  if (page.doc.context.trailerInfo.Encrypt) return t('the document is encrypted');
+  if (coveredByOwnText(page, rects, gone)) return t('a form field, a text box or a stamp lies over it');
+  return null;
+}
+
+/**
+ * The words that were removed, as far as the font says which letters they were.
+ *
+ * Only the ones that mean something on their own: five letters, or four with a
+ * digit among them. Shorter ones are in every title there is — but not two with
+ * capitals side by side, which is how a short name is written.
+ */
+function wordsOf(glyphs: { glyph: Glyph; operation: TextOperation }[]): string[] {
+  let text = '';
+  let last: Glyph | null = null;
+  for (const { glyph, operation } of glyphs) {
+    /* A line can be drawn a letter at a time: the gap says where a word ends. */
+    const apart =
+      last !== null &&
+      (Math.abs(glyph.box.y - last.box.y) > last.box.height / 2 ||
+        Math.abs(glyph.box.x - (last.box.x + last.box.width)) > last.box.height / 4);
+    text += (apart ? ' ' : '') + (operation.font.decode(glyph.code) ?? ' ');
+    last = glyph;
+  }
+  const all = text
+    .split(/[\s,;:!?()[\]"„“”]+/)
+    .map((word) => word.replace(/^[.\-–]+|[.\-–]+$/g, ''))
+    .filter((word) => word !== '');
+  const names = all
+    .slice(1)
+    .map((word, i) => [all[i]!, word])
+    .filter((pair) => pair.every((word) => /^\p{Lu}/u.test(word)))
+    .map((pair) => pair.join(' '));
+  return [...all, ...names]
+    .map((word) => word.toLowerCase())
+    .filter((word) => word.length >= 5 || (word.length >= 4 && /\d/.test(word)));
+}
+
 /** Obstacles touching the area being redacted — the rest are none of this job's business. */
 function blockingObstacles(obstacles: Obstacle[], rects: Rect[]): Obstacle[] {
   return obstacles.filter(
@@ -172,24 +256,33 @@ export function previewRedaction(
   page: PDFPage,
   rects: Rect[],
   standard?: StandardWidths,
-): { glyphs: number; obstacles: Obstacle[] } {
+  /** Annotations already taken out in the editor, by pdf.js id. */
+  gone?: ReadonlySet<string>,
+): { glyphs: number; obstacles: Obstacle[]; attached: number } {
+  const beyond = outOfReach(page, rects, gone);
+  if (beyond) return { glyphs: 0, obstacles: [{ reason: beyond }], attached: 0 };
+
   /* A page nothing can decode is an obstacle like any other: the person is
      told before they confirm, rather than after the save has failed. */
   const content = pageContentOrNothing(page, standard);
-  if (!content) return { glyphs: 0, obstacles: [{ reason: t('this page cannot be read') }] };
+  if (!content) return { glyphs: 0, obstacles: [{ reason: t('this page cannot be read') }], attached: 0 };
 
-  let glyphs = 0;
+  const centres: Point[] = [];
 
   for (const operation of content.operations) {
     for (const part of operation.parts) {
       if (part.kind !== 'glyphs') continue;
       for (const glyph of part.glyphs) {
-        if (rects.some((rect) => covers(rect, glyph.box))) glyphs++;
+        if (rects.some((rect) => covers(rect, glyph.box))) centres.push(centreOf(glyph.box));
       }
     }
   }
 
-  return { glyphs, obstacles: blockingObstacles(content.obstacles, rects) };
+  return {
+    glyphs: centres.length,
+    obstacles: blockingObstacles(content.obstacles, rects),
+    attached: attachedTo(page, rects, centres).length,
+  };
 }
 
 /**
@@ -204,26 +297,39 @@ export async function applyRedactions(
   standard?: StandardWidths,
 ): Promise<RedactionResult> {
   if (redactions.length === 0) {
-    return { bytes: source, removed: 0, refused: [] };
+    return { bytes: source, removed: 0, detached: 0, sameAddress: 0, elsewhere: [], refused: [] };
   }
 
   const doc = await PDFDocument.load(source, { ignoreEncryption: true });
   const pages = doc.getPages();
 
-  const byPage = new Map<number, Rect[]>();
+  const byPage = new Map<number, Redaction[]>();
   for (const redaction of redactions) {
     const list = byPage.get(redaction.page) ?? [];
-    list.push(redaction.rect);
+    list.push(redaction);
     byPage.set(redaction.page, list);
   }
 
   const refused: { page: number; reason: string }[] = [];
   let removed = 0;
+  let detached = 0;
   let changed = false;
+  /** What the structure tree may still say in words: content by page, and annotations. */
+  const gone = { content: new Map<PDFRef, Set<number>>(), annotations: new Set<PDFRef>() };
+  const addresses = new Set<string>();
+  const words = new Set<string>();
 
-  for (const [pageNumber, rects] of byPage) {
+  for (const [pageNumber, marked] of byPage) {
+    const rects = marked.map((r) => r.rect);
+    const cleared = clearing(marked);
     const page = pages[pageNumber - 1];
     if (!page) continue;
+
+    const beyond = outOfReach(page, cleared);
+    if (beyond) {
+      refused.push({ page: pageNumber, reason: beyond });
+      continue;
+    }
 
     const content = pageContentOrNothing(page, standard);
     if (!content) {
@@ -239,32 +345,102 @@ export async function applyRedactions(
     }
 
     const edits: { start: number; end: number; text: string }[] = [];
+    const marks = new Set<MarkedContent>();
+    const centres: Point[] = [];
+    const erased: { glyph: Glyph; operation: TextOperation }[] = [];
 
     for (const operation of content.operations) {
       const doomed = new Set<Glyph>();
       for (const part of operation.parts) {
         if (part.kind !== 'glyphs') continue;
         for (const glyph of part.glyphs) {
-          if (rects.some((rect) => covers(rect, glyph.box))) doomed.add(glyph);
+          if (!rects.some((rect) => covers(rect, glyph.box))) continue;
+          doomed.add(glyph);
+          if (!cleared.some((rect) => covers(rect, glyph.box))) continue;
+          centres.push(centreOf(glyph.box));
+          erased.push({ glyph, operation });
         }
       }
       if (doomed.size === 0) continue;
 
       removed += doomed.size;
+      // As far as one already there: what it stands in was added with it.
+      for (let at = operation.marks; at && !marks.has(at.mark); at = at.above) marks.add(at.mark);
       edits.push({ start: operation.start, end: operation.end, text: rewrite(operation, doomed) });
     }
 
+    const attached = attachedTo(page, cleared, centres);
+    if (edits.length === 0 && attached.length === 0) continue;
+    changed = true;
+
+    if (attached.length > 0) {
+      const { refs, addresses: led } = detach(doc, page, attached);
+      detached += attached.length;
+      for (const ref of refs) gone.annotations.add(ref);
+      for (const address of led) addresses.add(address);
+    }
+
     if (edits.length === 0) continue;
+    for (const word of wordsOf(erased)) words.add(word);
+    /* A marked point has no content to be found by, so on a page that lost text
+       none of them keeps words. */
+    for (const point of content.points) marks.add(point);
+
+    /* The sequence the text stood in keeps its number and nothing else. Not only
+       the keys known to hold text are taken out: a name can be written in more
+       ways than one, and what is not there cannot be spelled around. */
+    const numbers = gone.content.get(page.ref) ?? new Set<number>();
+    gone.content.set(page.ref, numbers);
+    for (const mark of marks) {
+      if (mark.mcid !== null) numbers.add(mark.mcid);
+      if (mark.shared) dropReplacements(mark.shared);
+      if (mark.inline) {
+        edits.push({ ...mark.inline, text: mark.mcid === null ? '<<>>' : `<</MCID ${mark.mcid}>>` });
+      }
+    }
 
     replaceContents(doc, page, splice(content.bytes, edits));
-    changed = true;
+    /* A picture of the page as it was, and what the program that made it kept
+       there for itself. */
+    page.node.delete(PDFName.of('Thumb'));
+    page.node.delete(PDFName.of('PieceInfo'));
   }
 
   if (!changed) {
-    return { bytes: source, removed, refused };
+    return { bytes: source, removed, detached, sameAddress: 0, elsewhere: [], refused };
   }
 
-  return { bytes: await doc.save({ useObjectStreams: false }), removed, refused };
+  scrubStructure(doc, gone.content, gone.annotations);
+  const sameAddress = linksLeadingTo(doc, addresses);
+  const elsewhere = wordsElsewhere(doc, words);
+  dropUnreachable(doc);
+
+  return { bytes: await doc.save({ useObjectStreams: false }), removed, detached, sameAddress, elsewhere, refused };
+}
+
+/** What is said about removed words the document still has somewhere else. */
+export function elsewhereWarning(places: Elsewhere[]): string[] {
+  if (places.length === 0) return [];
+  const called: Record<Elsewhere, string> = {
+    properties: t('the document’s title and properties'),
+    bookmarks: t('the bookmarks'),
+    comments: t('the comments'),
+  };
+  return [
+    t('Some of the words removed from the page are also written elsewhere and stay there: {places}.', {
+      places: places.map((place) => called[place]).join(', '),
+    }),
+  ];
+}
+
+/** What is said about an address that is still in the document somewhere else. */
+export function sameAddressWarning(count: number): string[] {
+  if (count === 0) return [];
+  return [
+    t('A link was removed with the text, but {n} other links in the document still lead to the same address.', {
+      n: count,
+    }),
+  ];
 }
 
 /** The message about pages that could not be cleaned. */

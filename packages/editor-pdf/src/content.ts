@@ -17,7 +17,7 @@
  */
 
 import { PDFArray, PDFDict, PDFName, PDFNumber, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
-import type { PDFPage } from 'pdf-lib';
+import type { PDFObject, PDFPage } from 'pdf-lib';
 
 import type { Rect, Rgb } from './annotations.js';
 import { winAnsiCodePoint, type StandardWidths } from './text.js';
@@ -52,10 +52,13 @@ const DELIMITER = new Set([0x28, 0x29, 0x3c, 0x3e, 0x5b, 0x5d, 0x7b, 0x7d, 0x2f,
 
 export type Token =
   | { kind: 'number'; start: number; end: number; value: number }
-  | { kind: 'string'; start: number; end: number; bytes: Uint8Array }
+  /** `unclosed` when the stream ended before the string did: everything in between is inside it. */
+  | { kind: 'string'; start: number; end: number; bytes: Uint8Array; unclosed?: boolean }
   | { kind: 'name'; start: number; end: number; value: string }
   | { kind: 'array-open' | 'array-close'; start: number; end: number }
   | { kind: 'dict-open' | 'dict-close'; start: number; end: number }
+  /** `true`, `false` and `null`: values like the numbers, and not operators. */
+  | { kind: 'keyword'; start: number; end: number }
   | { kind: 'operator'; start: number; end: number; value: string };
 
 function isRegular(byte: number): boolean {
@@ -127,8 +130,9 @@ export function tokenize(bytes: Uint8Array): Token[] {
       }
       // An odd number of digits: the last is padded with a zero, as the spec requires.
       if (high >= 0) out.push(high * 16);
+      const unclosed = i >= bytes.length;
       i++; // '>'
-      tokens.push({ kind: 'string', start, end: i, bytes: Uint8Array.from(out) });
+      tokens.push({ kind: 'string', start, end: i, bytes: Uint8Array.from(out), unclosed });
       continue;
     }
 
@@ -186,7 +190,7 @@ export function tokenize(bytes: Uint8Array): Token[] {
         out.push(ch);
         i++;
       }
-      tokens.push({ kind: 'string', start, end: i, bytes: Uint8Array.from(out) });
+      tokens.push({ kind: 'string', start, end: i, bytes: Uint8Array.from(out), unclosed: depth > 0 });
       continue;
     }
 
@@ -229,6 +233,11 @@ export function tokenize(bytes: Uint8Array): Token[] {
       continue;
     }
 
+    if (raw === 'true' || raw === 'false' || raw === 'null') {
+      tokens.push({ kind: 'keyword', start, end: i });
+      continue;
+    }
+
     // An inline image: raw bytes follow `ID` up to `EI`.
     if (raw === 'BI') {
       const idAt = indexOfOperator(bytes, i, 'ID');
@@ -260,6 +269,86 @@ function indexOfOperator(bytes: Uint8Array, from: number, word: string): number 
   }
   return -1;
 }
+
+/**
+ * Whether every inline image ends where it was taken to end.
+ *
+ * The bytes of a picture can hold ` EI ` themselves. Read as its end, the rest of
+ * the picture is taken for operators — and a stray bracket in it for a string that
+ * swallows the text after it, which is then on the page and not in what was read.
+ * One end for each picture is certain; one more anywhere is not.
+ *
+ * Readers do not agree on what an end is: pdf.js wants no space in front of it. So
+ * inside a picture every `EI` counts, whatever stands around it — the picture may
+ * have ended there, and what follows be the page — and after one, every `EI` that
+ * is not the beginning of a longer word.
+ */
+function imagesEndOnce(bytes: Uint8Array, tokens: Token[]): boolean {
+  const images = tokens.filter((token) => token.kind === 'operator' && token.value === 'BI');
+  if (images.length === 0) return true;
+  let ends = 0;
+  let image = 0;
+  for (let i = images[0]!.start; i + 1 < bytes.length; i++) {
+    if (bytes[i] !== 0x45 || bytes[i + 1] !== 0x49) continue;
+    while (image + 1 < images.length && images[image + 1]!.start <= i) image++;
+    const after = bytes[i + 2];
+    if (i < images[image]!.end || after === undefined || !isRegular(after)) ends++;
+  }
+  return ends === images.length;
+}
+
+/** Every operator a content stream can have. `ID` and `EI` are inside the one read as `BI`. */
+const OPERATORS = new Set(
+  (
+    'b B b* B* BDC BI BMC BT BX c cm CS cs d d0 d1 Do DP EMC ET EX f F f* G g gs h i j J K k l m M MP n ' +
+    'q Q re RG rg ri s S SC sc SCN scn sh T* Tc Td TD Tf Tj TJ TL Tm Tr Ts Tw Tz v w W W* y \' "'
+  ).split(' '),
+);
+
+/**
+ * What the operators that place and draw text are given: a number, a string, a name.
+ *
+ * Readers mend what is not quite so, each in its own way. `15-0` is 150 to pdf.js
+ * and no number here, and an operand too many is dropped by one from the front and
+ * by another from the back — so the text is drawn in one place and looked for in
+ * another, and a deletion that does not find it says it is gone.
+ */
+const OPERANDS = new Map([
+  ['cm', 'nnnnnn'],
+  ['Tm', 'nnnnnn'],
+  ['Td', 'nn'],
+  ['TD', 'nn'],
+  ['Tf', '/n'],
+  ['Tc', 'n'],
+  ['Tw', 'n'],
+  ['Tz', 'n'],
+  ['TL', 'n'],
+  ['Ts', 'n'],
+  ['Tr', 'n'],
+  ['Tj', 's'],
+  ["'", 's'],
+  ['"', 'nns'],
+  ['Do', '/'],
+  ['gs', '/'],
+]);
+
+/** Whether an operator is one there is, with what it has to be given. */
+function inStep(operator: string, operands: Token[]): boolean {
+  if (operator === 'TJ') {
+    return (
+      operands[0]?.kind === 'array-open' &&
+      operands[operands.length - 1]!.kind === 'array-close' &&
+      operands.slice(1, -1).every((o) => o.kind === 'string' || o.kind === 'number')
+    );
+  }
+  const wanted = OPERANDS.get(operator);
+  if (wanted === undefined) return OPERATORS.has(operator);
+  const letter = { number: 'n', string: 's', name: '/' } as Partial<Record<Token['kind'], string>>;
+  return operands.length === wanted.length && operands.every((o, i) => letter[o.kind] === wanted[i]);
+}
+
+/** A name as the stream gave it, already decoded: pdf-lib decodes what it is given once more. */
+const named = (value: string): PDFName => PDFName.of(value.replace(/#/g, '#23'));
 
 /* ── fonts ───────────────────────────────────────────────────────────── */
 
@@ -571,7 +660,8 @@ export function readFonts(
     if (kind === '/Type0') {
       const encoding = font.lookup(PDFName.of('Encoding'));
       const encodingName = encoding instanceof PDFName ? encoding.asString() : '';
-      if (encodingName !== '/Identity-H' && encodingName !== '/Identity-V') {
+      // Identity-V runs down the page, and everything here measures across it.
+      if (encodingName !== '/Identity-H') {
         // An embedded CMap would need a parser of its own to know how many bytes
         // make up one code.
         out.set(
@@ -667,6 +757,29 @@ export interface Glyph {
   advance: number;
 }
 
+/**
+ * A marked-content sequence the text stands in — `BDC … EMC`.
+ *
+ * It can carry the words a second time, as the text a reader copies in place of
+ * the glyphs, so whoever removes the glyphs has to know about it.
+ */
+export interface MarkedContent {
+  /** The range of the properties written in the stream, or null when they are in the resources. */
+  inline: { start: number; end: number } | null;
+  /** The properties kept in the page's resources. */
+  shared: PDFDict | null;
+  /** The number the structure tree knows this content by. */
+  mcid: number | null;
+}
+
+/** The marked content open at some point: the innermost, and what it stands in. A
+ *  chain and not a list, so that a page which opens ten thousand of them does not
+ *  carry ten thousand at every operator. */
+export interface OpenMark {
+  mark: MarkedContent;
+  above: OpenMark | null;
+}
+
 export interface TextOperation {
   /** Raspon bajtova cijele naredbe, s operandima. */
   start: number;
@@ -681,6 +794,9 @@ export interface TextOperation {
   horizontalScale: number;
   /** The `'` and `"` operators carry a move to a new line inside them. */
   leading: number;
+
+  /** The marked content the operator stands in, the innermost first. */
+  marks: OpenMark | null;
 
   font: FontInfo;
   /** 0 = fill, 3 = invisible (an OCR layer), the rest are strokes. */
@@ -745,6 +861,8 @@ export interface PageContent {
   bytes: Uint8Array;
   operations: TextOperation[];
   obstacles: Obstacle[];
+  /** Marked points (`DP`): properties with no content under them. */
+  points: MarkedContent[];
 }
 
 interface State {
@@ -914,6 +1032,12 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
   };
   const stack: State[] = [];
 
+  const properties = page.node.Resources()?.lookup(PDFName.of('Properties'));
+  /** The innermost sequence open now, and what it was before each one opened. */
+  let mark: OpenMark | null = null;
+  const opened: (OpenMark | null)[] = [];
+  const points: MarkedContent[] = [];
+
   let tm: Matrix = IDENTITY;
   let tlm: Matrix = IDENTITY;
 
@@ -922,16 +1046,38 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
   /** Where the current operator begins — the first operand, or the operator itself. */
   let operandStart = 0;
 
+  /* What cannot be read for certain stops a deletion and is not guessed at: an
+     operator in the middle of a list, one that does not exist or one with operands
+     that are not its own is the reader out of step with the page, and from there on
+     the text it finds is not the text that is drawn. */
+  let depth = 0;
+  let outOfStep = false;
+  let neverChosen = false;
+  const drawn = new Map<unknown, boolean>();
+  const withText = (object: PDFObject | undefined): boolean => {
+    let answer = drawn.get(object);
+    if (answer === undefined) drawn.set(object, (answer = mayDrawText(object)));
+    return answer;
+  };
+  if (!imagesEndOnce(bytes, tokens)) obstacles.push({ reason: 'an inline image whose end is not certain' });
+
   const numbers = () => operands.filter((o) => o.kind === 'number').map((o) => o.value);
 
   for (const token of tokens) {
     if (token.kind !== 'operator') {
+      if (token.kind === 'array-open' || token.kind === 'dict-open') depth++;
+      else if (token.kind === 'array-close' || token.kind === 'dict-close') depth--;
+      else if (token.kind === 'string' && token.unclosed) outOfStep = true;
       if (operands.length === 0) operandStart = token.start;
       operands.push(token);
       continue;
     }
 
+    if (depth !== 0) outOfStep = true;
+    depth = 0;
+
     const op = token.value;
+    if (!inStep(op, operands)) outOfStep = true;
     const start = operands.length > 0 ? operandStart : token.start;
     const values = numbers();
 
@@ -949,6 +1095,35 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
           state.ctm = multiply(values.slice(-6) as Matrix, state.ctm);
         }
         break;
+
+      case 'BMC':
+        opened.push(mark);
+        break;
+      case 'BDC':
+        opened.push(mark);
+        mark = { mark: markFrom(operands, properties), above: mark };
+        break;
+      case 'EMC':
+        mark = opened.pop() ?? null;
+        break;
+      case 'DP':
+        points.push(markFrom(operands, properties));
+        break;
+
+      case 'gs': {
+        /* A graphics state can choose a font as well, and nothing here follows it. */
+        const states = page.node.Resources()?.lookup(PDFName.of('ExtGState'));
+        const called = operands.find((o) => o.kind === 'name');
+        const chosen = called?.kind === 'name' && states instanceof PDFDict ? states.lookup(named(called.value)) : null;
+        if (chosen instanceof PDFDict && chosen.has(PDFName.of('Font'))) {
+          obstacles.push({ reason: 'a font chosen through the graphics state' });
+        }
+        const mask = chosen instanceof PDFDict ? chosen.lookup(PDFName.of('SMask')) : null;
+        if (mask instanceof PDFDict && withText(mask.lookup(PDFName.of('G')))) {
+          obstacles.push({ reason: 'a mask with text in it' });
+        }
+        break;
+      }
 
       case 'BT':
         tm = IDENTITY;
@@ -995,11 +1170,15 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
         state.fill = state.fillSpace === '/Pattern' ? null : [0, 0, 0];
         break;
       }
+      case 'SCN':
+        if (withText(patternOf(page, operands))) obstacles.push({ reason: 'a pattern with text in it' });
+        break;
       case 'g':
       case 'rg':
       case 'k':
       case 'sc':
       case 'scn':
+        if (op === 'scn' && withText(patternOf(page, operands))) obstacles.push({ reason: 'a pattern with text in it' });
         state.fill = colorFrom(op, values, state.fillSpace);
         if (op === 'g') state.fillSpace = '/DeviceGray';
         if (op === 'rg') state.fillSpace = '/DeviceRGB';
@@ -1033,7 +1212,7 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
       case 'Do': {
         const name = operands.find((o) => o.kind === 'name');
         if (name?.kind === 'name' && xobjects instanceof PDFDict) {
-          const target = xobjects.lookup(PDFName.of(name.value));
+          const target = xobjects.lookup(named(name.value));
           const dict = target instanceof PDFRawStream ? target.dict : undefined;
           const subtype = dict?.lookup(PDFName.of('Subtype'));
           if (dict && subtype instanceof PDFName && subtype.asString() === '/Form') {
@@ -1060,6 +1239,11 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
         }
 
         const font = state.font;
+        if (!font && !neverChosen) {
+          neverChosen = true;
+          // One that was chosen and is not in the resources has been told of already.
+          if (seenUnsupported.size === 0) obstacles.push({ reason: 'text in a font that was never chosen' });
+        }
         if (!font || font.unsupported) {
           // Without metrics there is no telling where the glyphs are; the obstacle is already recorded.
           break;
@@ -1105,6 +1289,7 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
           wordSpacing: state.wordSpacing,
           horizontalScale: state.horizontalScale,
           leading: state.leading,
+          marks: mark,
           font,
           renderMode: state.renderMode,
           fill: state.fill,
@@ -1123,7 +1308,88 @@ export function readPageContent(page: PDFPage, standard?: StandardWidths): PageC
     operands = [];
   }
 
-  return { bytes, operations, obstacles };
+  if (outOfStep || depth !== 0) obstacles.push({ reason: 'the page is written in a way that cannot be followed' });
+
+  return { bytes, operations, obstacles, points };
+}
+
+/** The pattern a colour operator was given, if it was given one. */
+function patternOf(page: PDFPage, operands: Token[]): PDFObject | undefined {
+  const called = operands[operands.length - 1];
+  const patterns = page.node.Resources()?.lookup(PDFName.of('Pattern'));
+  if (called?.kind !== 'name' || !(patterns instanceof PDFDict)) return undefined;
+  return patterns.lookup(named(called.value));
+}
+
+/**
+ * Whether a stream drawn from somewhere else — a pattern, a mask, what an
+ * annotation looks like — could draw text, itself or through what it draws in turn.
+ *
+ * Not read but looked through for the letters of the operators: they can be written
+ * in one way only, so where they are not, no text is. Where they are it may still be
+ * the bytes of a picture, and that is taken for text as well.
+ */
+export function mayDrawText(start: PDFObject | undefined): boolean {
+  const seen = new Set<PDFObject>();
+  const stack: (PDFObject | undefined)[] = [start];
+  while (stack.length > 0) {
+    const stream = stack.pop();
+    if (!(stream instanceof PDFRawStream) || seen.has(stream)) continue;
+    seen.add(stream);
+
+    let written: string;
+    try {
+      written = new TextDecoder('latin1').decode(decodePDFRawStream(stream).decode());
+    } catch {
+      return true;
+    }
+    if (/T[jJ]|['"]/.test(written)) return true;
+
+    const resources = stream.dict.lookup(PDFName.of('Resources'));
+    const kept = (kind: string): (PDFObject | undefined)[] | null => {
+      const dict = resources instanceof PDFDict ? resources.lookup(PDFName.of(kind)) : null;
+      return dict instanceof PDFDict ? dict.keys().map((key) => dict.lookup(key)) : null;
+    };
+    const objects = kept('XObject');
+    // What it draws is then the page's, and which one that is is not looked for.
+    if (!objects && /Do/.test(written)) return true;
+    for (const object of objects ?? []) {
+      if (object instanceof PDFRawStream && String(object.dict.lookup(PDFName.of('Subtype'))) === '/Form') stack.push(object);
+    }
+    stack.push(...(kept('Pattern') ?? []));
+    for (const state of kept('ExtGState') ?? []) {
+      const mask = state instanceof PDFDict ? state.lookup(PDFName.of('SMask')) : null;
+      if (mask instanceof PDFDict) stack.push(mask.lookup(PDFName.of('G')));
+    }
+  }
+  return false;
+}
+
+/** The properties a `BDC` was given: a dictionary on the spot, or the name of one in the resources. */
+function markFrom(operands: Token[], properties: unknown): MarkedContent {
+  const first = operands.find((o) => o.kind === 'dict-open');
+  if (first) {
+    const last = operands[operands.length - 1]!;
+    let mcid: number | null = null;
+    let depth = 0;
+    operands.forEach((token, i) => {
+      if (token.kind === 'dict-open' || token.kind === 'array-open') depth++;
+      else if (token.kind === 'dict-close' || token.kind === 'array-close') depth--;
+      else if (token.kind === 'name' && token.value === 'MCID' && depth === 1) {
+        const value = operands[i + 1];
+        if (value?.kind === 'number') mcid = value.value;
+      }
+    });
+    return { inline: { start: first.start, end: last.end }, shared: null, mcid };
+  }
+
+  const names = operands.filter((o) => o.kind === 'name');
+  const called = names.length > 1 ? names[names.length - 1]! : null;
+  const dict =
+    called?.kind === 'name' && properties instanceof PDFDict ? properties.lookup(named(called.value)) : null;
+  const shared = dict instanceof PDFDict ? dict : null;
+  const mcid = shared?.lookup(PDFName.of('MCID'));
+  return { inline: null, shared, mcid: mcid instanceof PDFNumber ? mcid.asNumber() : null };
 }
 
 function formBox(dict: PDFDict, ctm: Matrix): Rect | undefined {

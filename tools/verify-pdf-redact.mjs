@@ -13,7 +13,16 @@
  *   node tools/verify-pdf-redact.mjs
  */
 
-import { PDFDocument } from 'pdf-lib';
+import {
+  PDFArray,
+  PDFDict,
+  PDFDocument,
+  PDFHexString,
+  PDFName,
+  PDFRawStream,
+  PDFString,
+  decodePDFRawStream,
+} from 'pdf-lib';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { resolve, dirname } from 'node:path';
@@ -25,7 +34,7 @@ import './ts-resolve.mjs';
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(resolve(ROOT, 'packages/editor-pdf/package.json'));
 
-const { applyRedactions, previewRedaction, refusalWarning } = await import(
+const { applyRedactions, elsewhereWarning, previewRedaction, refusalWarning, sameAddressWarning } = await import(
   pathToFileURL(resolve(ROOT, 'packages/editor-pdf/src/redact.ts')).href
 );
 const { readPageContent, contentsOf } = await import(
@@ -309,6 +318,349 @@ check(
   refusalWarning(outcome?.refused ?? []).some((line) => /Page 1 was left untouched/.test(line)),
   refusalWarning(outcome?.refused ?? [])[0] ?? 'nothing was said',
 );
+
+/* ── the other copies of the words ───────────────────────────────────── */
+
+/*
+ * The same secret written everywhere a PDF keeps words nobody sees: a link over
+ * it, whose action is an object of its own; a highlight with the words in its
+ * comment, and its popup; the text a reader copies instead of the glyphs, in the
+ * stream, in the resources and in the structure tree; and a stream from an
+ * earlier save that nothing points at.
+ *
+ * Beside it a line that stays, with all of the same — which is what shows that
+ * the cleaning knows one from the other.
+ */
+const SECRET = 'tajna.osoba@primjer.hr';
+const KEPT = 'javna.osoba@primjer.hr';
+
+async function buildTagged({ second = `mailto:${KEPT}`, after = `${second}?next`, contentsArray = false } = {}) {
+  const pdf = await PDFDocument.load(buildPdf());
+  const { context } = pdf;
+  const pdfPage = pdf.getPages()[0];
+  const str = (value) => PDFHexString.fromText(value);
+  const hex = (value) => `<FEFF${[...value].map((c) => c.charCodeAt(0).toString(16).padStart(4, '0')).join('')}>`;
+
+  const stream = [
+    'BT /F1 12 Tf 30 150 Td',
+    `/P <</ActualText ${hex(`${SECRET} outer`)}>> BDC /Span <</MCID 0 /X true /ActualText ${hex(SECRET)}>> BDC (${SECRET}) Tj EMC EMC`,
+    `/Span <</ActualText ${hex(`${SECRET} point`)}>> DP`,
+    '0 -30 Td',
+    `/Span <</MCID 1 /ActualText ${hex(KEPT)}>> BDC (${KEPT}) Tj EMC`,
+    '0 -30 Td',
+    '/Span /P0 BDC (named) Tj EMC',
+    'ET',
+  ].join('\n');
+  const half = stream.indexOf('0 -30 Td');
+  const part = (text) => context.register(context.stream(text));
+  pdfPage.node.set(
+    PDFName.of('Contents'),
+    contentsArray ? context.register(context.obj([part(stream.slice(0, half)), part(stream.slice(half))])) : part(stream),
+  );
+  pdfPage.node.Resources().set(PDFName.of('Properties'), context.obj({ P0: { MCID: 2, ActualText: str(`${SECRET} named`) } }));
+  pdfPage.node.set(PDFName.of('PieceInfo'), context.obj({ Maker: { Private: str(`${SECRET} pieceinfo`) } }));
+
+  const link = (y, uri, next) =>
+    context.register(
+      context.obj({
+        Type: 'Annot', Subtype: 'Link', Rect: [28, y - 4, 170, y + 11],
+        A: context.register(context.obj({ S: 'URI', URI: PDFString.of(uri), Next: { S: 'URI', URI: PDFString.of(next) } })),
+      }),
+    );
+  pdfPage.node.set(PDFName.of('Thumb'), context.register(context.stream(`${SECRET} thumb`)));
+  const links = [link(150, `mailto:${SECRET}`, `mailto:${SECRET}?next`), link(120, second, after)];
+  const highlight = context.nextRef();
+  const popup = context.register(context.obj({ Type: 'Annot', Subtype: 'Popup', Rect: [200, 150, 260, 190], Parent: highlight }));
+  context.assign(
+    highlight,
+    context.obj({
+      Type: 'Annot', Subtype: 'Highlight', Rect: [28, 146, 170, 161], Popup: popup,
+      QuadPoints: [28, 161, 170, 161, 28, 146, 170, 146], Contents: str(`${SECRET} comment`),
+    }),
+  );
+  /* An underline whose popup is on no page, with a reply to it; and a highlight
+     whose rectangle takes in both lines and which marks only the second. */
+  const underline = context.nextRef();
+  const hiddenPopup = context.register(context.obj({ Type: 'Annot', Subtype: 'Popup', Rect: [0, 0, 9, 9], Contents: str(`${SECRET} popup`) }));
+  context.assign(underline, context.obj({ Type: 'Annot', Subtype: 'Underline', Rect: [28, 146, 170, 161], Popup: hiddenPopup, Contents: str(`${SECRET} underline`) }));
+  const reply = context.register(context.obj({ Type: 'Annot', Subtype: 'Text', Rect: [0, 0, 9, 9], IRT: underline, Contents: str(`${SECRET} reply`) }));
+  const wide = context.register(
+    context.obj({
+      Type: 'Annot', Subtype: 'Highlight', Rect: [28, 116, 170, 161],
+      QuadPoints: [28, 131, 170, 131, 28, 116, 170, 116], Contents: str(`${KEPT} wide`),
+    }),
+  );
+  pdfPage.node.set(PDFName.of('Annots'), context.obj([...links, highlight, popup, underline, reply, wide]));
+
+  const root = context.nextRef();
+  const element = (kid, words) => context.register(context.obj({ S: 'Span', P: root, Pg: pdfPage.ref, K: kid, ActualText: str(words), Alt: str(words) }));
+  context.assign(
+    root,
+    context.obj({
+      Type: 'StructTreeRoot',
+      K: [
+        /* The content under two elements, named the long way. */
+        { S: 'P', ActualText: str(`${SECRET} above`), K: { S: 'L', E: str(`${SECRET} between`), K: element([{ Type: 'MCR', MCID: 0, Pg: pdfPage.ref }], `${SECRET} tree`) } },
+        element(1, `${KEPT} tree`),
+        element([{ Type: 'OBJR', Obj: links[0] }], `${SECRET} link`),
+        /* In a circle, as a damaged file may have it. */
+        root,
+      ],
+    }),
+  );
+  pdf.catalog.set(PDFName.of('StructTreeRoot'), root);
+
+  context.register(context.stream(`(${SECRET} abandoned) Tj`));
+  return pdf.save({ useObjectStreams: false });
+}
+
+/** Every string and every stream of the file, unpacked, as one text. */
+async function everythingIn(bytes) {
+  const pdf = await PDFDocument.load(bytes);
+  const out = [];
+  const walk = (object) => {
+    if (object instanceof PDFString || object instanceof PDFHexString) out.push(object.decodeText());
+    else if (object instanceof PDFDict) object.values().forEach(walk);
+    else if (object instanceof PDFArray) object.asArray().forEach(walk);
+    else if (object instanceof PDFRawStream) {
+      walk(object.dict);
+      const text = new TextDecoder('latin1').decode(decodePDFRawStream(object).decode());
+      out.push(text);
+      // The strings inside it as well, however they are written.
+      for (const [, digits] of text.matchAll(/<([0-9A-Fa-f\s]+)>/g)) {
+        out.push(Buffer.from(digits.replace(/\s/g, ''), 'hex').toString('latin1').replace(/\0/g, ''));
+      }
+    }
+  };
+  for (const [, object] of pdf.context.enumerateIndirectObjects()) walk(object);
+  return out.join('\n');
+}
+const count = (text, word) => text.split(word).length - 1;
+
+const overSecret = { x: 25, y: 145, width: 160, height: 16 };
+for (const contentsArray of [false, true]) {
+  const how = contentsArray ? ', the page in two streams behind a reference' : '';
+  const tagged = await buildTagged({ contentsArray });
+  const before = await everythingIn(tagged);
+  const [secretBefore, keptBefore] = [count(before, SECRET), count(before, KEPT)];
+  check(`the fixture holds the secret in many places${how}`, secretBefore >= 9 && keptBefore >= 4, `${secretBefore} and ${keptBefore}`);
+
+  const said = previewRedaction((await PDFDocument.load(tagged)).getPages()[0], [overSecret], standard);
+  check(`the preview counts the link, the highlight and the underline${how}`, said.attached === 3 && said.glyphs === SECRET.length, JSON.stringify(said));
+
+  /* The named properties belong to the third line, so that one is cleared too. */
+  const cleaned = await applyRedactions(
+    tagged,
+    [
+      { id: 't1', page: 1, rect: overSecret },
+      { id: 't2', page: 1, rect: { x: 25, y: 85, width: 160, height: 16 } },
+    ],
+    standard,
+  );
+  const after = await everythingIn(cleaned.bytes);
+  check(`the secret is nowhere in the file, in no copy${how}`, count(after, SECRET) === 0, `${count(after, SECRET)} left`);
+  check(`and every copy of the line that stays is there${how}`, count(after, KEPT) === keptBefore, `${count(after, KEPT)} of ${keptBefore}`);
+  check(`what went is counted${how}`, cleaned.detached === 3 && cleaned.sameAddress === 0, `${cleaned.detached}, ${cleaned.sameAddress}`);
+}
+
+/* Over nothing but a link: a scan has its words in a picture. */
+const bare = await PDFDocument.load(buildPdf());
+bare.getPages()[0].node.set(
+  PDFName.of('Annots'),
+  bare.context.obj([{ Type: 'Annot', Subtype: 'Link', Rect: [200, 60, 280, 75], A: { S: 'URI', URI: PDFString.of(`mailto:${SECRET}`) } }]),
+);
+const bareCleaned = await applyRedactions(await bare.save({ useObjectStreams: false }), [{ id: 'b', page: 1, rect: { x: 195, y: 55, width: 90, height: 25 } }], standard);
+check('a link over no text goes as well', bareCleaned.detached === 1 && count(await everythingIn(bareCleaned.bytes), SECRET) === 0);
+
+/* The same address somewhere else is not ours to take, and is said. */
+const twice = await applyRedactions(await buildTagged({ second: `mailto:${SECRET}` }), [{ id: 's', page: 1, rect: overSecret }], standard);
+check('another link to the same address is left, and said', twice.sameAddress === 1 && sameAddressWarning(1).length === 1, `${twice.sameAddress}`);
+
+const onward = await applyRedactions(await buildTagged({ second: 'https://example.com/', after: `mailto:${SECRET}?next` }), [{ id: 'o', page: 1, rect: overSecret }], standard);
+check('also when it is where the link goes second', onward.sameAddress === 1, `${onward.sameAddress}`);
+
+/* A line written anew is still the line the link belongs to. */
+const anew = await applyRedactions(await buildTagged(), [{ id: 'n', page: 1, rect: overSecret, replaced: true }], standard);
+const anewText = await everythingIn(anew.bytes);
+check('a line written anew keeps its link', anew.detached === 0 && count(anewText, `mailto:${SECRET}`) === 2);
+check('but not the words a reader would copy for the old one', count(anewText, `${SECRET} tree`) === 0);
+
+/* The line below: its link reaches up to this one, as links do. */
+const near = await applyRedactions(await buildTagged(), [{ id: 'e', page: 1, rect: { x: 25, y: 130.5, width: 160, height: 30 } }], standard);
+check('a link that only touches the area stays', near.detached === 3 && count(await everythingIn(near.bytes), `mailto:${KEPT}`) === 2, `${near.detached}`);
+
+const reaching = await applyRedactions(await buildTagged(), [{ id: 'f', page: 1, rect: { x: 25, y: 128, width: 160, height: 33 } }], standard);
+check('one that the area takes a strip of goes', reaching.detached === 4, `${reaching.detached}`);
+
+/* ── what must be refused, and not called done ───────────────────────── */
+
+/*
+ * Found by the independent review: each of these said the text was gone, and pdf.js
+ * still read it.
+ */
+const wholePage = { id: 'w', page: 1, rect: { x: 0, y: 0, width: 300, height: 200 } };
+async function withContent(stream, change = () => {}) {
+  const pdf = await PDFDocument.load(buildPdf());
+  const one = pdf.getPages()[0];
+  one.node.set(PDFName.of('Contents'), pdf.context.register(pdf.context.stream(stream)));
+  change(pdf, one);
+  return pdf.save({ useObjectStreams: false });
+}
+const LINE = `BT /F1 12 Tf 30 150 Td (${SECRET}) Tj ET`;
+const overArea = (subtype, looks) => (pdf, one) =>
+  one.node.set(PDFName.of('Annots'), pdf.context.obj([pdf.context.register(pdf.context.obj({ Type: 'Annot', Subtype: subtype, Rect: [60, 145, 170, 165], ...(looks ? { AP: looks(pdf) } : {}) }))]));
+const formWith = (pdf, stream, resources = {}) =>
+  pdf.context.register(pdf.context.stream(stream, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 300, 200], Resources: resources }));
+const inPattern = (pdf, one) =>
+  one.node.Resources().set(PDFName.of('Pattern'), pdf.context.obj({ P1: pdf.context.register(pdf.context.stream('/X Do', { Type: 'Pattern', PatternType: 1, PaintType: 1, TilingType: 1, BBox: [0, 0, 9, 9], XStep: 9, YStep: 9, Resources: { XObject: { X: formWith(pdf, LINE) } } })) }));
+for (const [what, bytes, rect = wholePage.rect] of [
+  ['an encrypted document', await withContent(LINE, (pdf) => (pdf.context.trailerInfo.Encrypt = pdf.context.register(pdf.context.obj({ Filter: 'Standard' }))))],
+  ['a number that is not one', await withContent(`BT /F1 12 Tf 30 150 Td [(${SECRET}) --20 (12)] TJ ET`)],
+  ['a number with a minus inside it', await withContent(`BT /F1 12 Tf 30 15-0 Td (${SECRET}) Tj ET`)],
+  ['a number with a minus inside it, in a matrix', await withContent(`BT /F1 12 Tf 1 0 0 1 30 1-50 Tm (${SECRET}) Tj ET`)],
+  ['an operand too many', await withContent(`BT /F1 12 Tf 900 30 150 Td (${SECRET}) Tj ET`)],
+  ['operands left to the next operator', await withContent(`BT /F1 12 Tf 30 150 n Td (${SECRET}) Tj ET`)],
+  ['a name in a list of text', await withContent(`BT /F1 12 Tf 30 150 Td [/x (${SECRET})] TJ ET`)],
+  ['an operator there is not', await withContent(`${LINE} 1 0 0 nothing`)],
+  ['a string nothing closes', await withContent(`${LINE} BT (open`)],
+  ['a picture with its own end inside it', await withContent(`BI /W 1 /H 9 /BPC 8 /CS /G ID ab EI (cd EI ${LINE}`)],
+  ['a picture whose own end opens a string around the text', await withContent(`BI /W 1 /H 9 /BPC 8 /CS /G ID ab EI (cd EI ${LINE} ) n`)],
+  ['two pictures, the first with no space before its end', await withContent(`BI /W 1 /H 2 /BPC 8 /CS /G ID abEI ${LINE} BI /W 1 /H 2 /BPC 8 /CS /G ID ab EI`)],
+  ['two pictures, no space before either end', await withContent(`BI /W 1 /H 2 /BPC 8 /CS /G ID abEI ${LINE} BI /W 1 /H 2 /BPC 8 /CS /G ID a\0EI`)],
+  ['a picture whose end runs into the next operator', await withContent(`BI /W 1 /H 2 /BPC 8 /CS /G ID abEIQ ${LINE} BI /W 1 /H 2 /BPC 8 /CS /G ID ab EI`)],
+  ['the same in the second of three', await withContent(`BI /W 1 /H 2 /BPC 8 /CS /G ID ab EI BI /W 1 /H 2 /BPC 8 /CS /G ID abEIQ ${LINE} BI /W 1 /H 2 /BPC 8 /CS /G ID ab EI`)],
+  ['a mask with text', await withContent(`/G0 gs ${LINE}`, (pdf, one) => one.node.Resources().set(PDFName.of('ExtGState'), pdf.context.obj({ G0: { SMask: { S: 'Alpha', G: formWith(pdf, LINE) } } })))],
+  ['a pattern with text in a form of its own', await withContent(`/Pattern cs /P1 scn 0 0 9 9 re f ${LINE}`, inPattern)],
+  ['the same pattern in a stroke', await withContent(`/Pattern CS /P1 SCN 0 0 9 9 re S ${LINE}`, inPattern)],
+  ['a font never chosen beside a form somewhere else', await withContent(`/X1 Do BT 30 150 Td (${SECRET}) Tj ET`), { x: 20, y: 140, width: 160, height: 30 }],
+  ['a shape that draws words over it', await withContent(LINE, overArea('Square', (pdf) => ({ N: formWith(pdf, LINE) })))],
+  ['the same, one look of several', await withContent(LINE, overArea('Caret', (pdf) => ({ N: { On: formWith(pdf, LINE) } })))],
+  ['a font chosen through the graphics state', await withContent(`/G0 gs ${LINE}`, (pdf, one) => one.node.Resources().set(PDFName.of('ExtGState'), pdf.context.obj({ G0: { Font: [one.node.Resources().lookup(PDFName.of('Font')).get(PDFName.of('F1')), 12] } })))],
+  ['text in a font never chosen', await withContent(`BT 30 150 Td (${SECRET}) Tj ET`)],
+  ['a form field over it', await withContent(LINE, overArea('Widget'))],
+  ['a text box over it', await withContent(LINE, overArea('FreeText'))],
+]) {
+  const shown = previewRedaction((await PDFDocument.load(bytes, { ignoreEncryption: true })).getPages()[0], [rect], standard);
+  const done = await applyRedactions(bytes, [{ ...wholePage, rect }], standard);
+  check(
+    `${what} is refused, before and at the save`,
+    shown.obstacles.length > 0 && done.refused.length === 1 && done.removed === 0 && done.bytes === bytes,
+    done.refused[0]?.reason ?? `removed ${done.removed}`,
+  );
+}
+const pictureFine = await applyRedactions(await withContent(`BI /W 1 /H 4 /BPC 8 /CS /G ID abcd EI ${LINE}`), [wholePage], standard);
+check('an ordinary inline picture stands in nobody’s way', pictureFine.refused.length === 0 && pictureFine.removed === SECRET.length, JSON.stringify(pictureFine.refused));
+
+/* And what looks like the things above and is not. */
+for (const [what, bytes] of [
+  ['a shape with a picture of its own that has no words', await withContent(LINE, overArea('Square', (pdf) => ({ N: formWith(pdf, '0 0 9 9 re S') })))],
+  ['a mask with no words', await withContent(`/G0 gs ${LINE}`, (pdf, one) => one.node.Resources().set(PDFName.of('ExtGState'), pdf.context.obj({ G0: { SMask: { S: 'Alpha', G: formWith(pdf, '0 0 9 9 re f') } } })))],
+  ['two ordinary pictures', await withContent(`BI /W 1 /H 4 /BPC 8 /CS /G ID abcd EI ${LINE} BI /W 1 /H 4 /BPC 8 /CS /G ID abcd\nEI`)],
+]) {
+  const done = await applyRedactions(bytes, [wholePage], standard);
+  check(`${what}: the deletion goes through`, done.refused.length === 0 && done.removed === SECRET.length, done.refused[0]?.reason ?? '');
+}
+
+/* A line written anew is drawn whatever lies over the old one; refusing the old one
+   would leave both. */
+const under = await withContent(LINE, overArea('Watermark'));
+const underDone = await applyRedactions(under, [{ ...wholePage, replaced: true }], standard);
+check('a line written anew under a watermark does not leave the old one', underDone.refused.length === 0 && underDone.removed === SECRET.length, underDone.refused[0]?.reason ?? '');
+
+/* A link that begins just under the top of the area, with the letters inside it. */
+const edge = await withContent(LINE, (pdf, one) =>
+  one.node.set(PDFName.of('Annots'), pdf.context.obj([pdf.context.register(pdf.context.obj({ Type: 'Annot', Subtype: 'Link', Rect: [30, 153, 180, 165], A: { S: 'URI', URI: PDFString.of(`mailto:${SECRET}`) } }))])));
+const edgeDone = await applyRedactions(edge, [{ ...wholePage, rect: { x: 20, y: 140, width: 270, height: 13.9 } }], standard);
+check('a link over a removed letter goes, however little of it the area takes', edgeDone.detached === 1 && edgeDone.removed === SECRET.length, `${edgeDone.detached}, ${edgeDone.removed}`);
+
+/* An element of the structure that hangs in two places. */
+const forked = await withContent(`/Span <</MCID 0>> BDC ${LINE} EMC`, (pdf, one) => {
+  const leaf = pdf.context.register(pdf.context.obj({ S: 'Span', Pg: one.ref, K: 0 }));
+  const branch = (text) => pdf.context.register(pdf.context.obj({ S: 'P', ActualText: PDFString.of(text), K: [leaf] }));
+  pdf.catalog.set(PDFName.of('StructTreeRoot'), pdf.context.obj({ K: [branch(SECRET), branch(SECRET)] }));
+});
+const forkedDone = await applyRedactions(forked, [wholePage], standard);
+check('both places an element hangs in lose its words', count(await everythingIn(forked), SECRET) === 3 && count(await everythingIn(forkedDone.bytes), SECRET) === 0);
+
+/* Bytes pdf-lib cannot parse are looked through for what they point at, in time
+   that grows with their length and not with its square. */
+const unreadable = new TextDecoder('latin1').decode(await withContent(LINE)).replace('%%EOF', '');
+const digits = encode(`${unreadable}\n99 0 obj\n<</Broken abc /X ${'1'.repeat(150_000)}>>\nendobj\n%%EOF\n`);
+const digitsDoc = await PDFDocument.load(digits);
+digitsDoc.catalog.set(PDFName.of('Names'), [...digitsDoc.context.enumerateIndirectObjects()].find(([ref]) => ref.objectNumber === 99)?.[0] ?? PDFName.of('missing'));
+const digitsBytes = await digitsDoc.save({ useObjectStreams: false });
+const began = performance.now();
+const digitsDone = await applyRedactions(digitsBytes, [wholePage], standard);
+const took = performance.now() - began;
+check('a long number where nothing can be parsed does not stop the save', digitsDone.removed === SECRET.length && digitsBytes.length > 150_000 && took < 5000, `${Math.round(took)} ms`);
+
+/* A text box the person has deleted in the editor is gone before the deletion. */
+const boxed = await withContent(LINE, overArea('FreeText'));
+const boxedPage = (await PDFDocument.load(boxed)).getPages()[0];
+const boxRef = boxedPage.node.lookup(PDFName.of('Annots')).get(0);
+check(
+  'a text box already deleted in the editor does not count',
+  previewRedaction(boxedPage, [wholePage.rect], standard, new Set([`${boxRef.objectNumber}R`])).obstacles.length === 0,
+);
+
+/* ── what must not be touched ────────────────────────────────────────── */
+
+/** Two pages, `change` deciding what they share. */
+async function twoPages(change) {
+  const pdf = await PDFDocument.load(buildPdf());
+  const first = pdf.getPages()[0];
+  const second = pdf.addPage([300, 200]);
+  second.node.set(PDFName.of('Resources'), first.node.Resources());
+  const part = (text) => pdf.context.register(pdf.context.stream(text));
+  change(pdf, first, second, part);
+  return pdf.save({ useObjectStreams: false });
+}
+const secondOf = async (bytes) => new TextDecoder('latin1').decode(contentsOf((await PDFDocument.load(bytes)).getPages()[1]));
+
+const shared = await twoPages((pdf, first, second, part) => {
+  const head = part('BT /F1 12 Tf 30 180 Td (letterhead) Tj ET');
+  first.node.set(PDFName.of('Contents'), pdf.context.obj([head, part(LINE)]));
+  second.node.set(PDFName.of('Contents'), pdf.context.obj([head, part('BT /F1 12 Tf 30 150 Td (second) Tj ET')]));
+});
+const sharedDone = await applyRedactions(shared, [{ id: 'p', page: 1, rect: overSecret }], standard);
+check('a stream another page draws as well is left as it was', (await secondOf(sharedDone.bytes)) === (await secondOf(shared)));
+check('and the secret is gone from the page all the same', count(await everythingIn(sharedDone.bytes), SECRET) === 0);
+
+const crooked = await twoPages((pdf, first, second, part) => {
+  first.node.set(PDFName.of('Contents'), part(LINE));
+  const content = part('BT /F1 12 Tf 30 150 Td (second) Tj ET');
+  second.node.set(PDFName.of('Contents'), content);
+  first.node.set(
+    PDFName.of('Annots'),
+    pdf.context.obj([pdf.context.register(pdf.context.obj({ Type: 'Annot', Subtype: 'Highlight', Rect: [28, 146, 170, 161], Popup: content }))]),
+  );
+});
+const crookedDone = await applyRedactions(crooked, [{ id: 'c', page: 1, rect: overSecret }], standard);
+check('what a highlight calls its popup and is not one is not deleted', crookedDone.detached === 1 && (await secondOf(crookedDone.bytes)) === (await secondOf(crooked)));
+
+/* ── what is left, and said ──────────────────────────────────────────── */
+
+const titled = await withContent(LINE, (pdf) => {
+  pdf.setTitle(`Mail to ${SECRET}`);
+  const outline = pdf.context.nextRef();
+  pdf.context.assign(outline, pdf.context.obj({ First: { Title: PDFHexString.fromText(SECRET), Parent: outline } }));
+  pdf.catalog.set(PDFName.of('Outlines'), outline);
+});
+const titledDone = await applyRedactions(titled, [wholePage], standard);
+check('words still in the title and in a bookmark are said', titledDone.elsewhere.join() === 'properties,bookmarks' && elsewhereWarning(titledDone.elsewhere).length === 1, titledDone.elsewhere.join());
+const short = await applyRedactions(
+  await withContent('BT /F1 12 Tf 30 150 Td (Ana Kos o radu) Tj ET', (pdf) => pdf.setTitle('Ugovor Ana  Kos')),
+  [wholePage],
+  standard,
+);
+check('a short name in the title is said as well', short.elsewhere.join() === 'properties', short.elsewhere.join());
+const common = await applyRedactions(
+  await withContent('BT /F1 12 Tf 30 150 Td (Ana Kos o radu) Tj ET', (pdf) => pdf.setTitle('Ugovor o radu')),
+  [wholePage],
+  standard,
+);
+check('two short words that are no name are not', common.elsewhere.length === 0, common.elsewhere.join());
+check('and nothing is said where they are nowhere else', pictureFine.elsewhere.length === 0 && elsewhereWarning([]).length === 0);
 
 /* ── outcome ─────────────────────────────────────────────────────────── */
 

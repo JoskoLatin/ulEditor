@@ -2086,7 +2086,7 @@ class PdfEditor implements EditorInstance {
       const page = doc.getPages()[view.source - 1];
       if (!page) return;
 
-      const preview = previewRedaction(page, [rect], await this.#standardWidths());
+      const preview = previewRedaction(page, [rect], await this.#standardWidths(), this.#dropped);
 
       if (preview.obstacles.length > 0) {
         this.host.notify.show(
@@ -2098,7 +2098,7 @@ class PdfEditor implements EditorInstance {
         return;
       }
 
-      if (preview.glyphs === 0) {
+      if (preview.glyphs === 0 && preview.attached === 0) {
         this.host.notify.show('info', t('There is no text in that area.'));
         return;
       }
@@ -2114,7 +2114,12 @@ class PdfEditor implements EditorInstance {
 
       this.host.notify.show(
         'info',
-        t('{n} characters will be removed from the document when you save.', { n: preview.glyphs }),
+        preview.attached === 0
+          ? t('{n} characters will be removed from the document when you save.', { n: preview.glyphs })
+          : t('{n} characters will be removed from the document when you save, with the links and highlights on them: {m}.', {
+              n: preview.glyphs,
+              m: preview.attached,
+            }),
       );
     } catch (err) {
       this.host.notify.show(

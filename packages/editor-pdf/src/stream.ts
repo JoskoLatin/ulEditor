@@ -75,28 +75,32 @@ export function splice(
  * The array of streams is collapsed into the first one in the process — it was
  * read as one, so it is written back as one; the rest are emptied so nothing old
  * remains.
+ *
+ * **Unless another page draws it too.** A letterhead, or the `q` a stamping tool
+ * puts round every page, is one stream for all of them, and written over it would
+ * put this page's content on the others. Those are left, and this page stops
+ * pointing at them.
  */
 export function replaceContents(doc: PDFDocument, page: PDFPage, bytes: Uint8Array): void {
+  const elsewhere = new Set<PDFRef>();
+  for (const other of doc.getPages()) {
+    if (other.ref !== page.ref) for (const ref of streamsOf(other)) elsewhere.add(ref);
+  }
+  const own = streamsOf(page).filter((ref) => !elsewhere.has(ref));
+
+  const stream = doc.context.flateStream(bytes);
+  const first = own[0];
+  if (first) doc.context.assign(first, stream);
+  for (const ref of own.slice(1)) {
+    if (ref !== first) doc.context.assign(ref, doc.context.flateStream(new Uint8Array(0)));
+  }
+  page.node.set(PDFName.of('Contents'), first ?? doc.context.register(stream));
+}
+
+/** The streams a page is drawn from — also where the list of them is an object of its own. */
+function streamsOf(page: PDFPage): PDFRef[] {
   const raw = page.node.get(PDFName.of('Contents'));
-
-  const refs: PDFRef[] = [];
-  if (raw instanceof PDFRef) refs.push(raw);
-  else if (raw instanceof PDFArray) {
-    for (let i = 0; i < raw.size(); i++) {
-      const item = raw.get(i);
-      if (item instanceof PDFRef) refs.push(item);
-    }
-  }
-
-  const first = refs[0];
-  if (!first) {
-    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.flateStream(bytes)));
-    return;
-  }
-
-  doc.context.assign(first, doc.context.flateStream(bytes));
-  for (const ref of refs.slice(1)) {
-    doc.context.assign(ref, doc.context.flateStream(new Uint8Array(0)));
-  }
-  page.node.set(PDFName.of('Contents'), first);
+  const list = raw instanceof PDFRef ? page.doc.context.lookup(raw) : raw;
+  if (list instanceof PDFArray) return list.asArray().filter((item): item is PDFRef => item instanceof PDFRef);
+  return raw instanceof PDFRef ? [raw] : [];
 }
