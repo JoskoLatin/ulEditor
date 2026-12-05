@@ -380,6 +380,70 @@ check('whatever its case', convertedName('CJENIK.XLS') === 'CJENIK.xlsx', conver
   check('and so is one with sheets inside it, named from the inside out', inAll === book.sheets[0].cells.size, `${nested.sheets.length} sheets, ${inAll} cells`);
 }
 
+/* ── what a file says it holds, against what it does (card 731) ──────── */
+
+{
+  const { Cfb } = await import(pathToFileURL(resolve(ROOT, 'packages/editor-office/src/cfb.ts')).href);
+  const u16 = (n) => [n & 0xff, (n >> 8) & 0xff];
+
+  /* A MERGECELLS record of six bytes that says 65,535: half a megabyte of them took
+     the whole of the memory, and nothing could catch that. */
+  const said = readXls(makeXls({ sheetRecords: [[0x00e5, [...u16(0xffff), ...u16(5), ...u16(5), ...u16(0), ...u16(1)]]] }));
+  check('a merge record holds as many merges as it has room for, whatever it says', said.sheets[0].merges.length === 2, `${said.sheets[0].merges.length} merges`);
+
+  const used = () => process.memoryUsage().arrayBuffers;
+  const attempt = (bytes) => {
+    const before = used();
+    let error = '';
+    let length = 0;
+    try {
+      length = new Cfb(bytes).stream('Workbook')?.length ?? 0;
+    } catch (e) {
+      error = e.message;
+    }
+    return { grew: Math.round((used() - before) / 1e6), error, length };
+  };
+  const directory = 512 * 2;
+  const fat = 512;
+
+  /* Sectors past the end of the file, and a stream that says it is a megabyte. */
+  const sparse = makeXls();
+  const view = new DataView(sparse.buffer);
+  view.setUint32(fat + 9 * 4, 10, true);
+  for (let i = 10; i < 127; i++) view.setUint32(fat + i * 4, i + 1, true);
+  view.setUint32(fat + 127 * 4, 0xfffffffe, true);
+  view.setUint32(directory + 128 + 120, 1_000_000, true);
+  const far = attempt(sparse);
+  check('a stream ends where the file does, whatever its chain and its size say', far.length <= sparse.length, JSON.stringify(far));
+
+  /* The same through the mini stream: a cutoff above the stream's size sent it there,
+     and a stream came out as long as its entry said. */
+  const mini = makeXls();
+  const miniView = new DataView(mini.buffer);
+  miniView.setUint32(56, 0xffffffff, true);
+  miniView.setUint32(directory + 128 + 120, 1_000_000, true);
+  const small = attempt(mini);
+  check('and so does one that would come out of the mini stream', small.length <= mini.length, JSON.stringify(small));
+
+  /* A DIFAT sector that names itself: each time round, its sectors went into the FAT again. */
+  const looped = makeXls();
+  const loop = new DataView(looped.buffer);
+  loop.setUint32(68, 2, true);
+  loop.setUint32(3 * 512 + 508, 2, true);
+  const round = attempt(looped);
+  check('a DIFAT that names itself is read once', round.grew < 32, JSON.stringify(round));
+
+  const odd = makeXls();
+  new DataView(odd.buffer).setUint16(30, 16, true);
+  let refused = '';
+  try {
+    readXls(odd);
+  } catch (e) {
+    refused = e.message;
+  }
+  check('sectors of a size the format has not are no compound file', /not a valid Office file|nije valjana/i.test(refused), refused);
+}
+
 const failed = checks.filter((c) => !c.passed);
 console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`);
 process.exit(failed.length === 0 ? 0 : 1);

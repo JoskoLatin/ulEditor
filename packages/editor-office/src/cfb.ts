@@ -34,8 +34,15 @@ export class Cfb {
     this.#bytes = bytes;
     this.#view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-    this.#sectorSize = 1 << this.#view.getUint16(30, true);
+    /* 512 or 4096 bytes, the two the format has. Another size is no compound file,
+       and a large one made every count below larger with it (card 731). */
+    const shift = this.#view.getUint16(30, true);
+    if (shift !== 9 && shift !== 12) throw new Error('Not a compound file: its sectors are of no size the format has.');
+    this.#sectorSize = 1 << shift;
+    /* 4096, which the format says it must be. Any other made a stream of any size
+       come from the mini stream: a file of 2.5 KB gave one of 60 MB (card 731). */
     this.#miniCutoff = this.#view.getUint32(56, true);
+    if (this.#miniCutoff !== 4096) throw new Error('Not a compound file: its mini stream cutoff is not the one the format has.');
 
     /* The FAT: which sector follows which. Its own sectors are listed in the
        header's DIFAT, and past 109 of them in a chain of DIFAT sectors. */
@@ -46,7 +53,13 @@ export class Cfb {
     }
     let difat = this.#view.getUint32(68, true);
     const perDifat = this.#sectorSize / 4 - 1;
-    for (let guard = 0; isSector(difat) && guard < 4096; guard++) {
+    /* Each DIFAT sector once, and no more FAT sectors than the file has sectors: one
+       that named itself was read four thousand times, each time adding to the FAT
+       (a file of 4 KB took a gigabyte; card 731). */
+    const inFile = Math.floor(bytes.length / this.#sectorSize);
+    const seen = new Set<number>();
+    while (isSector(difat) && !seen.has(difat) && fatSectors.length < inFile) {
+      seen.add(difat);
       const at = this.#sectorOffset(difat);
       for (let i = 0; i < perDifat; i++) {
         const sect = this.#view.getUint32(at + i * 4, true);
@@ -55,6 +68,7 @@ export class Cfb {
       difat = this.#view.getUint32(at + perDifat * 4, true);
     }
 
+    fatSectors.length = Math.min(fatSectors.length, inFile);
     const perSector = this.#sectorSize / 4;
     this.#fat = new Uint32Array(fatSectors.length * perSector);
     fatSectors.forEach((sect, index) => {
@@ -88,6 +102,9 @@ export class Cfb {
     while (isSector(sect) && !visited.has(sect)) {
       visited.add(sect);
       const at = this.#sectorOffset(sect);
+      /* A sector past the end of the file is the end of the stream: counted, they
+         made one of megabytes of nothing out of a file of a few kilobytes (card 731). */
+      if (at >= this.#bytes.length) break;
       parts.push(this.#bytes.subarray(at, at + this.#sectorSize));
       sect = this.#fat[sect] ?? ENDOFCHAIN;
     }
@@ -97,7 +114,9 @@ export class Cfb {
   }
 
   #readMiniChain(start: number, size: number): Uint8Array {
-    const out = new Uint8Array(size);
+    // No longer than the mini stream it comes out of, whatever its entry says.
+    const out = new Uint8Array(Math.min(size, this.#miniStream.length));
+    size = out.length;
     let sect = start;
     let written = 0;
     const visited = new Set<number>();

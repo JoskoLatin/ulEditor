@@ -563,7 +563,8 @@ export function readXls(bytes: Uint8Array): Workbook {
         }
         case 0x00e5: {
           // MERGECELLS
-          const count = view.getUint16(record.start, true);
+          // As many as the record holds, whatever it says: one of six bytes said 65,535 (card 731).
+          const count = Math.min(view.getUint16(record.start, true), Math.max(0, (Math.min(record.len, stream.length - record.start) - 2) >> 3));
           for (let i = 0; i < count; i++) {
             const at = record.start + 2 + i * 8;
             const rowFirst = view.getUint16(at, true);
