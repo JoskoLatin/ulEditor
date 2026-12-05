@@ -404,10 +404,15 @@ export function readXls(bytes: Uint8Array): Workbook {
   let truncated = false;
   const budget = { links: MOST_LINKS };
 
+  /* A sheet read once, however many sheet records point at it. A file of 0.4 MB
+     that named one sheet four hundred times took a gigabyte and seven seconds
+     (the review of card 726, card 731), as an .xlsx did before card 530. */
+  const seen = new Set<number>();
   for (const bound of bounds) {
-    if (!bound.worksheet) continue;
+    if (!bound.worksheet || seen.has(bound.offset)) continue;
     const from = byOffset.get(bound.offset);
     if (from === undefined) continue;
+    seen.add(bound.offset);
 
     const cells = new Map<string, Cell>();
     const merges: Merge[] = [];

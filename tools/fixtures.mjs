@@ -901,8 +901,12 @@ export function makeXls(opts = {}) {
   }
 
   const boundsheetLen = 4 + 4 + 2 + 1 + 1 + sheetNameBytes.length;
-  const sheetOffset = globals.length + boundsheetLen + 4; // + the EOF record
-  globals.push(...rec(0x0085, [...u32(sheetOffset), ...u16(0), sheetNameBytes.length, 0x00, ...sheetNameBytes]));
+  // `sheetCopies`: as many sheet records, every one of them pointing at the one sheet.
+  const copies = opts.sheetCopies ?? 1;
+  const sheetOffset = globals.length + boundsheetLen * copies + 4; // + the EOF record
+  for (let i = 0; i < copies; i++) {
+    globals.push(...rec(0x0085, [...u32(sheetOffset), ...u16(0), sheetNameBytes.length, 0x00, ...sheetNameBytes]));
+  }
   globals.push(...rec(0x000a, []));
 
   /* The worksheet: two labels, a formatted amount, a date as RK, a merge. */

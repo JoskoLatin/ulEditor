@@ -357,6 +357,19 @@ check('whatever its case', convertedName('CJENIK.XLS') === 'CJENIK.xlsx', conver
   );
 }
 
+/* ── one sheet named many times ──────────────────────────────────────── */
+
+{
+  /* Every sheet record read in full, also where they all point at one sheet: 400 of
+     them on one sheet of 20,000 cells took a gigabyte (card 731). */
+  const { label } = xlsRecords;
+  const cells = Array.from({ length: 300 }, (_, i) => label(10 + i, 0, `red ${i}`));
+  const began = Date.now();
+  const book = readXls(makeXls({ sheetCopies: 300, sheetRecords: cells }));
+  const took = Date.now() - began;
+  check('a sheet named three hundred times is read once', book.sheets.length === 1 && book.sheets[0].cells.get('309,0')?.text === 'red 299', `${book.sheets.length} sheets, ${took} ms`);
+}
+
 const failed = checks.filter((c) => !c.passed);
 console.log(`\n${checks.length - failed.length}/${checks.length} checks passed`);
 process.exit(failed.length === 0 ? 0 : 1);
