@@ -1,3 +1,7 @@
 # Files that are copied to the Linux server as they are: LF, whatever the
 # checkout does to everything else.
 deploy/** text eol=lf
+
+# A patch is applied to files with LF line ends, and pnpm keeps a hash of it in the
+# lockfile: a checkout that turned it into CRLF would change both (card 719).
+patches/** -text
