@@ -921,16 +921,22 @@ export function makeXls(opts = {}) {
      conversion has to say the formula will not survive it. */
   sheet.push(...rec(0x0006, [...cell(2, 1, 2), ...f64(2469), ...u16(0), ...u32(0), ...u16(0)]));
   sheet.push(...rec(0x00e5, [...u16(1), ...u16(2), ...u16(2), ...u16(0), ...u16(1)]));
+  // What a check adds, as [id, payload]: more cells, links.
+  for (const [id, payload] of opts.sheetRecords ?? []) sheet.push(...rec(id, payload));
   sheet.push(...rec(0x000a, []));
 
   /* The stream, padded past the 4096-byte mini-stream cutoff so it may legally
-     live in ordinary sectors and the fixture needs no mini FAT at all. */
-  const stream = new Uint8Array(4096);
-  stream.set([...globals, ...sheet]);
-
-  /* The compound file: sector 0 the FAT, sector 1 the directory, 2-9 the stream. */
+     live in ordinary sectors and the fixture needs no mini FAT at all. One FAT
+     sector names 128, two of them its own and the directory's. */
   const sectorSize = 512;
-  const out = new Uint8Array(sectorSize * 11);
+  const records = [...globals, ...sheet];
+  const sectors = Math.max(8, Math.ceil(records.length / sectorSize));
+  if (sectors > 126) throw new Error('makeXls: a stream of more than 126 sectors needs a second FAT sector');
+  const stream = new Uint8Array(sectors * sectorSize);
+  stream.set(records);
+
+  /* The compound file: sector 0 the FAT, sector 1 the directory, the rest the stream. */
+  const out = new Uint8Array(sectorSize * (3 + sectors));
   const view = new DataView(out.buffer);
 
   out.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
@@ -950,8 +956,9 @@ export function makeXls(opts = {}) {
   const fatAt = sectorSize;
   view.setUint32(fatAt, 0xfffffffd, true); // sector 0: the FAT itself
   view.setUint32(fatAt + 4, 0xfffffffe, true); // sector 1: the directory, one sector
-  for (let i = 2; i <= 9; i++) view.setUint32(fatAt + i * 4, i === 9 ? 0xfffffffe : i + 1, true);
-  for (let i = 10; i < sectorSize / 4; i++) view.setUint32(fatAt + i * 4, 0xffffffff, true);
+  const last = 1 + sectors;
+  for (let i = 2; i <= last; i++) view.setUint32(fatAt + i * 4, i === last ? 0xfffffffe : i + 1, true);
+  for (let i = last + 1; i < sectorSize / 4; i++) view.setUint32(fatAt + i * 4, 0xffffffff, true);
 
   const entry = (index, name, type, start, size) => {
     const at = sectorSize * 2 + index * 128;
@@ -970,6 +977,43 @@ export function makeXls(opts = {}) {
   out.set(stream, sectorSize * 3);
   return out;
 }
+
+/**
+ * Records for `makeXls({ sheetRecords })`, as [id, payload]: a cell of text, a link
+ * of each kind Excel and LibreOffice write, and a `HYPERLINK` formula.
+ */
+export const xlsRecords = (() => {
+  const u16 = (n) => [n & 0xff, (n >> 8) & 0xff];
+  const u32 = (n) => [n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, (n >>> 24) & 0xff];
+  const wide = (text) => [...text].flatMap((ch) => u16(ch.charCodeAt(0)));
+  const guid = (hex) => hex.match(/../g).map((h) => parseInt(h, 16));
+  /** A HyperlinkString: its length with the NUL, the letters, the NUL. */
+  const string = (text) => [...u32(text.length + 1), ...wide(text), 0, 0];
+  const HLINK = guid('d0c9ea79f9bace118c8200aa004ba90b');
+  const URL = guid('e0c9ea79f9bace118c8200aa004ba90b');
+  const FILE = guid('0303000000000000c000000000000046');
+  const urlMoniker = (url, size = (url.length + 1) * 2 + 24) => [...URL, ...u32(size), ...wide(url), 0, 0, ...new Array(24).fill(0)];
+  const fileMoniker = (up, narrow, unicode) => [
+    ...FILE, ...u16(up), ...u32(narrow.length + 1), ...[...narrow].map((ch) => ch.charCodeAt(0)), 0,
+    ...u16(0xffff), ...u16(0xdead), ...new Array(20).fill(0),
+    ...(unicode ? [...u32(6 + unicode.length * 2), ...u32(unicode.length * 2), ...u16(3), ...wide(unicode)] : u32(0)),
+  ];
+  const hlink = (rows, cols, flags, ...parts) => [
+    0x01b8,
+    [...u16(rows[0]), ...u16(rows[1]), ...u16(cols[0]), ...u16(cols[1]), ...HLINK, ...u32(2), ...u32(flags), ...parts.flat()],
+  ];
+  const label = (row, col, text) => [0x0204, [...u16(row), ...u16(col), ...u16(0), ...u16(text.length), 0x01, ...wide(text)]];
+  /** `=HYPERLINK("…";"…")` as Excel compiles it, and the text it last showed. */
+  const hyperlink = (row, col, address, shown, fn = 359) => {
+    const str = (text) => [0x17, text.length, 0x01, ...wide(text)];
+    const tokens = [...str(address), ...str(shown), 0x42, 2, ...u16(fn)];
+    return [
+      [0x0006, [...u16(row), ...u16(col), ...u16(0), 0, 0, 0, 0, 0, 0, 0xff, 0xff, ...u16(0), ...u32(0), ...u16(tokens.length), ...tokens]],
+      [0x0207, [...u16(shown.length), 0x01, ...wide(shown)]],
+    ];
+  };
+  return { u32, string, guid, urlMoniker, fileMoniker, hlink, label, hyperlink };
+})();
 
 /* ── OpenDocument ────────────────────────────────────────────────────── */
 
@@ -1084,6 +1128,24 @@ export function makeOds() {
     mimetype: [strToU8(mime), { level: 0 }],
     'META-INF/manifest.xml': strToU8(ODF_MANIFEST(mime)),
     'content.xml': strToU8(content),
+    'styles.xml': strToU8(`<?xml version="1.0" encoding="UTF-8"?>\n<office:document-styles ${ODF_NS}/>`),
+  });
+}
+
+/**
+ * An `.ods` of the tables given, as `<table:table>` elements, and nothing else; or, with
+ * `content`, of that whole `content.xml`, for a file that names its namespaces otherwise.
+ */
+export function makeOdsOf(tables, content) {
+  const mime = 'application/vnd.oasis.opendocument.spreadsheet';
+  return zipSync({
+    mimetype: [strToU8(mime), { level: 0 }],
+    'META-INF/manifest.xml': strToU8(ODF_MANIFEST(mime)),
+    'content.xml': strToU8(
+      content ??
+        `<?xml version="1.0" encoding="UTF-8"?>\n<office:document-content ${ODF_NS} office:version="1.3">` +
+          `<office:body><office:spreadsheet>${tables}</office:spreadsheet></office:body></office:document-content>`,
+    ),
     'styles.xml': strToU8(`<?xml version="1.0" encoding="UTF-8"?>\n<office:document-styles ${ODF_NS}/>`),
   });
 }

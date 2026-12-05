@@ -58,7 +58,7 @@ import {
 import { applyCellEdits, findCells, typedKind, writeXlsx } from './xlsx-edit.js';
 import { readText, type Archive } from './ooxml.js';
 import { readOds, readOdt } from './odf.js';
-import { applyOdsEdits, type OdsEdit } from './ods-edit.js';
+import { applyOdsEdits, odsWritable, type OdsEdit } from './ods-edit.js';
 import { writeOdf } from './odf-package.js';
 import { readDoc } from './doc.js';
 import { readRtf } from './rtf.js';
@@ -2819,6 +2819,9 @@ class XlsxPreviewEditor implements EditorInstance {
     const uri = target?.uri ?? this.doc.uri;
     const xml = readText(archive, 'content.xml');
     if (xml === null) throw new Error(t('The workbook cannot be written.'));
+    if (!odsWritable(xml)) {
+      throw new Error(t('This spreadsheet is written in a way this program cannot change safely, so nothing was saved.'));
+    }
 
     const edits: OdsEdit[] = [];
     for (const [key, value] of written) {
@@ -2828,6 +2831,13 @@ class XlsxPreviewEditor implements EditorInstance {
     }
 
     const next = applyOdsEdits(xml, edits);
+    /* Read back before it goes over the file. The cells are rewritten with the prefixes
+       LibreOffice uses, and a file that binds others has them unbound now: saved, it
+       would not open again (the review of card 726). */
+    const check = new DOMParser().parseFromString(next, 'application/xml');
+    if (check.getElementsByTagName('parsererror').length > 0) {
+      throw new Error(t('This spreadsheet is written in a way this program cannot change safely, so nothing was saved.'));
+    }
     const bytes = writeOdf(archive, next);
 
     /* No fidelity warning, for the reason the other two in-place saves give

@@ -15,7 +15,7 @@ import { unzipSync, strFromU8 } from 'fflate';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { makeXls } from './fixtures.mjs';
+import { makeXls, xlsRecords } from './fixtures.mjs';
 import './ts-resolve.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -239,6 +239,121 @@ check('whatever its case', convertedName('CJENIK.XLS') === 'CJENIK.xlsx', conver
     'a sheet name Excel forbids is made legal rather than passed through',
     written.length > 0 && !/[\\/?*[\]:]/.test(written),
     written,
+  );
+}
+
+/* ── links ───────────────────────────────────────────────────────────── */
+
+/*
+ * An HLINK record for each kind Excel and LibreOffice write, as each writes it:
+ * read from the two files they made of one workbook (card 726). Excel puts a
+ * `mailto:` in a moniker meant for files; LibreOffice in one meant for addresses.
+ */
+{
+  const { u32, string, guid, urlMoniker, fileMoniker, hlink, label, hyperlink } = xlsRecords;
+  const SHOP = 'https://example.com/dio?a=1&b=2';
+  const words = ['trgovina', 'sa sidrom', 'pošta', 'račun', 'unc', 'isti list', 'list', '', 'okvir', 'kratko', 'nepoznato', 'raspon', 'previše', 'obično', 'ime'];
+  const records = [
+    ...words.map((text, i) => (text ? label(10 + i, 0, text) : null)).filter(Boolean),
+    label(21, 1, 'raspon b'),
+    ...hyperlink(17, 0, 'https://example.com/formula', 'iz formule'),
+    // CONCATENATE of two strings is no link, whatever the first of them says.
+    ...hyperlink(23, 0, 'https://example.com/spojeno', 'obično', 336),
+    hlink([10, 10], [0, 0], 0x17, string('trgovina'), urlMoniker(SHOP)),
+    hlink([11, 11], [0, 0], 0x1f, string('sa sidrom'), urlMoniker('https://example.com/stranica'), string('odjeljak')),
+    hlink([12, 12], [0, 0], 0x15, string('pošta'), fileMoniker(0, 'mailto:ana@example.com')),
+    hlink([13, 13], [0, 0], 0x01, fileMoniker(1, 'racun.xlsx', 'račun.xlsx')),
+    hlink([14, 14], [0, 0], 0x117, string('unc'), string('\\\\server\\a.xlsx')),
+    hlink([15, 15], [0, 0], 0x1c, string('isti list'), string('B1')),
+    hlink([16, 16], [0, 0], 0x08, string("'List1'!A1")),
+    // Over the formula's cell, which leads where the formula says.
+    hlink([17, 17], [0, 0], 0x03, urlMoniker(SHOP)),
+    hlink([18, 18], [0, 0], 0x83, string('_blank'), urlMoniker('https://example.com/okvir')),
+    // Longer than its record, and a moniker of a kind nobody can measure.
+    hlink([19, 19], [0, 0], 0x03, urlMoniker(SHOP, 4000)),
+    // What it holds could be read as anything: here, as the place after it.
+    hlink([20, 20], [0, 0], 0x0b, guid('0903000000000000c000000000000046'), string('A1')),
+    hlink([21, 21], [0, 1], 0x03, urlMoniker('https://example.com/raspon')),
+    hlink([22, 22], [0, 0], 0x08, u32(0xffffffff)),
+    hlink([24, 24], [0, 0], 0x08, string('NekoIme')),
+    // Past the last column there is nothing to count.
+    hlink([0, 65535], [200, 255], 0x03, urlMoniker(SHOP)),
+  ];
+  const book = readXls(makeXls({ sheetRecords: records }));
+  const links = book.sheets[0].links ?? new Map();
+  const got = [...links].map(([key, link]) => `${key} ${link.url ?? JSON.stringify(link.place)}`).sort().join(' | ');
+  const want = [
+    `10,0 ${SHOP}`,
+    '11,0 https://example.com/stranica#odjeljak',
+    '12,0 mailto:ana@example.com',
+    '13,0 ../račun.xlsx',
+    '14,0 \\\\server\\a.xlsx',
+    '15,0 {"sheet":null,"row":0,"col":1}',
+    '16,0 {"sheet":"List1","row":0,"col":0}',
+    '17,0 https://example.com/formula',
+    '18,0 https://example.com/okvir',
+    '21,0 https://example.com/raspon',
+    '21,1 https://example.com/raspon',
+  ].sort().join(' | ');
+  check('every link of an .xls is read, as Excel and LibreOffice write them', got === want, got);
+  check('and nothing more is said of the file for them', book.notes.every((note) => !/link/.test(note)), book.notes.join(' '));
+
+  const sheetOnly = readXls(makeXls({ sheetRecords: [label(10, 0, 'x'), hlink([10, 10], [0, 0], 0x03, urlMoniker(SHOP))] }));
+  check('a file without one is read as before', readXls(makeXls()).sheets[0].links === undefined && sheetOnly.sheets[0].links?.size === 1);
+
+  book.sheets[0].name = 'Ana: list';
+  links.set('23,0', { place: { sheet: 'Ana: list', row: 4, col: 2 } });
+  links.set('24,0', { url: 'https://example.com/\u0001\uffffx' });
+  const archive = unzipSync(buildXlsx(book.sheets));
+  const sheetXml = strFromU8(archive['xl/worksheets/sheet1.xml']);
+  const rels = strFromU8(archive['xl/worksheets/_rels/sheet1.xml.rels'] ?? new Uint8Array());
+  const target = (ref) => {
+    const id = new RegExp(`<hyperlink ref="${ref}" r:id="([^"]+)"/>`).exec(sheetXml)?.[1];
+    return id && new RegExp(`Id="${id}"[^>]*Target="([^"]*)" TargetMode="External"`).exec(rels)?.[1];
+  };
+  check(
+    'a converted .xls keeps its links',
+    target('A11') === SHOP.replace('&', '&amp;') && target('A12') === 'https://example.com/stranica#odjeljak' && target('B22') === 'https://example.com/raspon',
+    `${target('A11')} ${target('A12')} ${target('B22')}`,
+  );
+  /* A path to a share leads Excel to send who is asking, and the new file has no mark
+     of where it came from (the review of card 726). What this program does not open
+     is not written, and the person is told so before the save. */
+  check(
+    'but not those this program does not open itself, and that is said',
+    !/ref="A1[345]"/.test(sheetXml) && !/mailto|server|ra.un/.test(rels) && book.convert.losses.some((loss) => /e-mail/.test(loss)),
+    `${sheetXml.match(/ref="A1[345]"/g)} ${book.convert.losses.join(' | ')}`,
+  );
+  check('one address is one relationship, however many cells lead there', (rels.match(/raspon/g) ?? []).length === 1);
+  check(
+    'a place by the name its sheet is written under',
+    sheetXml.includes(`<hyperlink ref="A16" location="B1"/>`) && sheetXml.includes(`<hyperlink ref="A24" location="'Ana  list'!C5"/>`),
+    sheetXml.slice(sheetXml.indexOf('<hyperlinks>')),
+  );
+  check('an address goes in as it is opened, with nothing XML has no place for', target('A25') === 'https://example.com/%01%EF%BF%BFx', target('A25'));
+
+  const names = (all) => [...strFromU8(unzipSync(buildXlsx(all.map((name) => ({ ...book.sheets[0], name }))))['xl/workbook.xml']).matchAll(/name="([^"]*)"/g)].map((m) => m[1]);
+  const written = names(['A\u0001', 'A', '\u0001\u0002']).join('|');
+  check('sheet names are cleaned before they are made unique', written === 'A|A 2|Sheet3', written);
+  const long = names(['a'.repeat(27) + '\u{1F600}bb', 'a'.repeat(27) + '\u{1F600}bb', 'a'.repeat(27) + ' 2']);
+  check('and numbered ones are each another, a letter cut in half and all', new Set(long).size === 3, long.join('|'));
+
+  /* A place leads to the first sheet of its name, whatever the case, as a click does. */
+  const two = [{ ...book.sheets[0], name: 'S' }, { ...book.sheets[0], name: 's', links: new Map([['0,0', { place: { sheet: 's', row: 0, col: 0 } }]]) }];
+  const placed = /<hyperlink ref="A1" location="([^"]*)"/.exec(strFromU8(unzipSync(buildXlsx(two))['xl/worksheets/sheet2.xml']))?.[1];
+  check('a place is written to the sheet a click would go to', placed === "'S'!A1", placed);
+}
+
+{
+  /* Excel keeps 65,530 links on a sheet; one range can lie over more cells than that. */
+  const { label, hlink, string } = xlsRecords;
+  const book = readXls(makeXls({ sheetRecords: [label(999, 69, 'kut'), hlink([0, 999], [0, 69], 0x08, string('A1'))] }));
+  const sheetXml = strFromU8(unzipSync(buildXlsx(book.sheets))['xl/worksheets/sheet1.xml']);
+  const count = (sheetXml.match(/<hyperlink /g) ?? []).length;
+  check(
+    'a converted sheet has no more links than Excel allows, and that is said',
+    book.sheets[0].links?.size === 70_000 && count === 65_530 && book.convert.losses.some((loss) => /65,530/.test(loss)),
+    `${book.sheets[0].links?.size} read, ${count} written`,
   );
 }
 

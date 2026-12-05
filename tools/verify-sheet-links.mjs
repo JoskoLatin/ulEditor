@@ -16,6 +16,8 @@
 import { chromium } from 'playwright';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 
+import { makeOdsOf, makeXls, xlsRecords } from './fixtures.mjs';
+
 const args = process.argv.slice(2);
 const url = args.includes('--url') ? args[args.indexOf('--url') + 1] : 'http://localhost:5273';
 
@@ -397,6 +399,199 @@ try {
   const took = Date.now() - began;
   check('twenty thousand links over the whole sheet open like any other file', took < 10_000, `${took} ms`);
   check('and that there were too many is said', (await book.innerText()).includes('200,000'));
+
+  /* ── the other two kinds of spreadsheet ────────────────────────────── */
+
+  /* An .ods keeps a link in the cell itself, as LibreOffice writes it: a `text:a` in
+     its paragraph, a place with a dot where Excel has an exclamation mark. */
+  const a = (href, words) => `<text:a xlink:href="${href}" xlink:type="simple">${words}</text:a>`;
+  const said = (inner, more = '') => `<table:table-cell office:value-type="string"${more}>${inner}</table:table-cell>`;
+  const ods = (rows) =>
+    makeOdsOf(
+      `<table:table table:name="Dijelovi">${rows.map((row) => `<table:table-row>${row}</table:table-row>`).join('')}</table:table>` +
+        `<table:table table:name="Ana's list">${Array.from({ length: 220 }, (_, i) => `<table:table-row><table:table-cell/>${said(`<text:p>red ${i + 1}</text:p>`)}</table:table-row>`).join('')}</table:table>`,
+    );
+  await open(
+    ods([
+      said(`<text:p>${a(SHOP.replace('&', '&amp;'), 'trgovina')}</text:p>`) + said('<text:p>b jedan</text:p>'),
+      said(`<text:p>vidi ${a("#'Ana''s list'.$B$200", 'drugi list')}</text:p>`),
+      // The address has a semicolon in it, which is what OpenFormula separates arguments by.
+      `<table:table-cell table:formula="of:=HYPERLINK(&quot;https://example.com/a;b&quot;;&quot;iz formule&quot;)" office:value-type="string" office:string-value="iz formule"><text:p>iz formule</text:p></table:table-cell>`,
+      // A link in a note to the cell is the note's, beside the paragraph or in it.
+      said(`<office:annotation><text:p>${a('https://example.com/biljeska', 'b')}</text:p></office:annotation><text:p><office:annotation><text:p>${a('https://example.com/biljeska', 'b')}</text:p></office:annotation>obično</text:p>`),
+      said(`<text:p>${a('https://example.com/isto', 'isto')}</text:p>`, ' table:number-columns-repeated="3"'),
+      said(`<text:p>${a('#B1', 'gore')}</text:p>`),
+      said(`<text:p>${a('#Nigdje.A1', 'nema lista')}</text:p>`),
+      said(`<text:p><text:span>${a('http://example.com/staro', 'staro')}</text:span></text:p>`),
+    ]),
+    'listovi.ods',
+  );
+  const odsLinks = await book.locator('td[data-ref] a').evaluateAll((all) => all.map((one) => one.textContent).join());
+  check('an .ods shows its links, and only them', odsLinks === 'trgovina,vidi drugi list,iz formule,isto,isto,isto,gore,nema lista,staro', odsLinks);
+  await link('0,0').click();
+  await settle();
+  await link('2,0').click();
+  await settle();
+  const odsWent = (await opened()).join(' ');
+  check('and they lead where the file says, a formula with a semicolon in it as well', odsWent === `${SHOP} https://example.com/a;b`, odsWent);
+  await link('5,0').click();
+  await settle();
+  check('a place on the same sheet is gone to', (await book.locator('td[data-hit="true"]').allInnerTexts()).join() === 'b jedan');
+  await link('6,0').click();
+  await settle();
+  check('a sheet that is not there is said', (await toast()).includes('Nigdje'), await toast());
+  await link('1,0').click();
+  await settle();
+  const odsThere = await book.evaluate((el) => ({ sheet: el.querySelector('.ul-sheet-tabs [data-active="true"]')?.textContent, hit: el.querySelector('td[data-hit="true"]')?.textContent }));
+  check('and one on another', odsThere.sheet === "Ana's list" && odsThere.hit === 'red 200', JSON.stringify(odsThere));
+  await book.locator('.ul-sheet-tabs button').first().click();
+
+  await link('0,0').dblclick();
+  await page.keyboard.type('nova trgovina');
+  await page.keyboard.press('Enter');
+  await cell('3,0').dblclick();
+  await page.keyboard.type('obično 2');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => (window.__written.length = 0));
+  await page.keyboard.press('Control+S');
+  const odsSaved = await page.waitForFunction(() => window.__written.length > 0, null, { timeout: 15_000 }).then(
+    () => page.evaluate(() => window.__written[0]),
+    () => null,
+  );
+  const content = odsSaved ? strFromU8(unzipSync(Uint8Array.from(odsSaved))['content.xml']) : '';
+  check(
+    'a retyped .ods cell keeps its link in the file, as one in an .xlsx does',
+    content.includes(`<text:p>${a(SHOP.replace('&', '&amp;'), 'nova trgovina')}</text:p>`),
+    content ? content.slice(content.indexOf('nova trgovina') - 120, content.indexOf('nova trgovina') + 30) : 'nothing was written',
+  );
+  check('and not the link of a note', content.includes('<text:p>obično 2</text:p>'), content.slice(content.indexOf('obično 2') - 80, content.indexOf('obično 2') + 20));
+  if (odsSaved) {
+    await open(Uint8Array.from(odsSaved), 'spremljeno.ods');
+    check('opened again it is a link still', (await link('0,0').innerText()) === 'nova trgovina' && (await link('0,0').getAttribute('title')) === SHOP);
+  }
+
+  /* What the review of card 726 made of it. The retyped link is written anew, never
+     copied: a copied tag kept a prefix its cell had declared, and the saved file did
+     not open again. Where a prefix is bound below the root the link goes, not the file. */
+  const retypeAndSave = async (ref, words) => {
+    await cell(ref).dblclick();
+    await page.keyboard.type(words);
+    await page.keyboard.press('Enter');
+    await page.evaluate(() => (window.__written.length = 0));
+    await page.keyboard.press('Control+S');
+    const bytes = await page.waitForFunction(() => window.__written.length > 0, null, { timeout: 8000 }).then(
+      () => page.evaluate(() => window.__written[0]),
+      () => null,
+    );
+    return bytes ? strFromU8(unzipSync(Uint8Array.from(bytes))['content.xml']) : '';
+  };
+  const parses = (xml) => page.evaluate((text) => new DOMParser().parseFromString(text, 'application/xml').getElementsByTagName('parsererror').length === 0, xml);
+  await open(
+    ods([
+      said(`<text:p><text:a k:href="https://example.com/k">tamo</text:a></text:p>`, ' xmlns:k="http://www.w3.org/1999/xlink"'),
+      // An empty link first: the cell leads where it does, before and after.
+      said(`<text:p><text:a xlink:href="https://example.com/prvi"/>riječi ${a('https://example.com/drugi', 'x')}</text:p>`),
+    ]),
+    'prefiksi.ods',
+  );
+  check('a link whose prefix its cell declares is shown', (await link('0,0').getAttribute('title')) === 'https://example.com/k');
+  const declared = await retypeAndSave('0,0', 'novo');
+  check('retyped, the file it is saved to opens', declared.includes('<text:p>novo</text:p>') && (await parses(declared)), declared.slice(declared.indexOf('novo') - 80, declared.indexOf('novo') + 20));
+
+  // The cell binds `text` to something else: its words are no link, and a retype makes none.
+  await open(
+    ods([
+      said(`<text:p>${a('https://example.com/pojavi', 'x')}</text:p>`, ' xmlns:text="urn:example:nije-odf"') + said('<text:p>y</text:p>'),
+      // Nor is a paragraph of some other kind the cell's.
+      said(`<q:p xmlns:q="urn:example:q">${a('https://example.com/tudji', 'x')}</q:p><text:p>z</text:p>`),
+    ]),
+    'vezani.ods',
+  );
+  const unlinked = (await link('0,0').count()) === 0 && (await link('1,0').count()) === 0;
+  const rebound = await retypeAndSave('0,0', 'novo');
+  check('a link that was not shown is not made by a retype', unlinked && rebound.includes('<text:p>novo</text:p>'), rebound.slice(rebound.indexOf('novo') - 90, rebound.indexOf('novo') + 20));
+
+  await open(ods([said(`<text:p><text:a xlink:href="https://example.com/prvi"/>riječi ${a('https://example.com/drugi', 'x')}</text:p>`)]), 'prazni.ods');
+  const before = await link('0,0').getAttribute('title');
+  const empty = await retypeAndSave('0,0', 'novo');
+  check(
+    'a cell leads where it did after a retype, an empty first link and all',
+    before === 'https://example.com/prvi' && empty.includes(`${a('https://example.com/prvi', 'novo')}`),
+    `${before}: ${empty.slice(empty.indexOf('novo') - 90, empty.indexOf('novo') + 10)}`,
+  );
+
+  /* The address is the `xlink:href`, which LibreOffice follows, whatever comes before it;
+     and one written over two lines is read as a parser reads it, before and after. */
+  await open(
+    ods([
+      said(`<text:p><text:a office:href="https://example.com/prvi-atribut" xlink:href="https://example.com/xlink">x</text:a></text:p>`),
+      said(`<text:p><text:a xlink:href="https://example.com/a\r\nb">y</text:a></text:p>`),
+    ]),
+    'atributi.ods',
+  );
+  const shownAs = [await link('0,0').getAttribute('title'), await link('1,0').getAttribute('title')].join(' ');
+  await retypeAndSave('0,0', 'novo');
+  const both = await retypeAndSave('1,0', 'drugo');
+  const savedAs = [...both.matchAll(/xlink:href="([^"]*)" xlink:type="simple">(novo|drugo)</g)].map((m) => m[1]).join(' ');
+  check(
+    'the address of a link is the one LibreOffice follows, and stays it after a retype',
+    shownAs === 'https://example.com/xlink https://example.com/a%20b' && savedAs === 'https://example.com/xlink https://example.com/a b',
+    `${shownAs} / ${savedAs}`,
+  );
+
+  /* A DTD can add rows the scan does not count, and a retype then lands on another. */
+  await open(
+    makeOdsOf('', `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE office:document-content [<!ENTITY e "red">]>\n<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3"><office:body><office:spreadsheet><table:table table:name="D"><table:table-row><table:table-cell office:value-type="string"><text:p>&e;</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>`),
+    'dtd.ods',
+  );
+  const withDtd = await retypeAndSave('0,0', 'novo');
+
+  /* `office:` bound to something else: the rewritten cell would parse, and say nothing
+     to LibreOffice. */
+  await open(
+    makeOdsOf('', `<?xml version="1.0" encoding="UTF-8"?>\n<o:document-content xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:office="urn:example:nije-odf" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" o:version="1.3"><o:body><o:spreadsheet><table:table table:name="D"><table:table-row><table:table-cell o:value-type="string"><text:p>staro</text:p></table:table-cell></table:table-row></table:table></o:spreadsheet></o:body></o:document-content>`),
+    'ured.ods',
+  );
+  const elsewhere = await retypeAndSave('0,0', 'novo');
+  check('nor one whose cells would be written in another namespace than it reads them in', elsewhere === '' && /safely|sigurno/.test(await toast()), `${elsewhere.length} written; ${await toast()}`);
+  check('a file with a DTD is not saved over, and that is said', withDtd === '' && /safely|sigurno/.test(await toast()), `${withDtd.length} written; ${await toast()}`);
+
+  /* A file that names its namespaces otherwise has cells rewritten with prefixes it
+     does not bind. That is not saved over it, and it is said. */
+  const NS = 'xmlns:o="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:tb="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:t="urn:oasis:names:tc:opendocument:xmlns:text:1.0"';
+  await open(
+    makeOdsOf('', `<?xml version="1.0" encoding="UTF-8"?>\n<o:document-content ${NS} o:version="1.3"><o:body><o:spreadsheet><tb:table tb:name="Drugi"><tb:table-row><tb:table-cell o:value-type="string"><t:p>staro</t:p></tb:table-cell></tb:table-row></tb:table></o:spreadsheet></o:body></o:document-content>`),
+    'drugaciji.ods',
+  );
+  const refused = await retypeAndSave('0,0', 'novo');
+  check('a file whose cells would be written with prefixes it does not bind is not saved over, and that is said', refused === '' && /safely|sigurno/.test(await toast()), `${refused.length} written; ${await toast()}`);
+
+  /* An .xls keeps them in HLINK records after the cells: verify-xls.mjs reads every
+     kind. Here, that what is read is drawn and followed as the others are. */
+  const { label, hlink, string, urlMoniker, hyperlink } = xlsRecords;
+  await open(
+    makeXls({
+      sheetRecords: [
+        label(10, 0, 'trgovina'),
+        label(11, 0, 'gore'),
+        ...hyperlink(12, 0, 'https://example.com/formula', 'iz formule'),
+        hlink([10, 10], [0, 0], 0x03, urlMoniker(SHOP)),
+        hlink([11, 11], [0, 0], 0x08, string("'List1'!A1")),
+      ],
+    }),
+    'stari.xls',
+  );
+  const xlsLinks = await book.locator('td[data-ref] a').evaluateAll((all) => all.map((one) => one.textContent).join());
+  check('an .xls shows its links', xlsLinks === 'trgovina,gore,iz formule', xlsLinks);
+  await link('10,0').click();
+  await settle();
+  await link('12,0').click();
+  await settle();
+  const xlsWent = (await opened()).join(' ');
+  check('and they are followed', xlsWent === `${SHOP} https://example.com/formula`, xlsWent);
+  await link('11,0').click();
+  await settle();
+  check('a place as well', (await book.locator('td[data-hit="true"]').allInnerTexts()).join() === 'Mjesec');
 
   check('nothing broke on the way', errors.length === 0, errors.join(' | '));
 } finally {

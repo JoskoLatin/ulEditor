@@ -9,7 +9,7 @@
  *
  * The original `.xls` is never touched. What comes out is a plain, valid
  * workbook: values, the number formats that decide what a date and an amount
- * look like, merged ranges and column widths. What it deliberately does not
+ * look like, merged ranges, column widths and links. What it deliberately does not
  * carry is stated before the save happens, not discovered afterwards — the
  * formulas (their last calculated values go instead) and the old file's
  * styling. That is the fidelity rule as this project states it: never quietly.
@@ -18,11 +18,21 @@
 import { strToU8, zipSync } from 'fflate';
 
 import { escapeXml } from './docx-edit.js';
+import { MOST_ON_A_SHEET, carried, outsideOf } from './sheet-links.js';
 import { columnName, type Sheet } from './xlsx.js';
 
 const SHEET_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const PKG_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+
+/**
+ * Text as XML can hold it. A cell or an address of an old file can have any
+ * character in it, and one that XML has no place for makes the whole workbook
+ * one that will not open.
+ */
+function xmlSafe(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '');
+}
 
 /**
  * Text going into an attribute value, quotes included.
@@ -34,7 +44,46 @@ const PKG_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships
  * one closes the attribute early and the workbook will not open at all.
  */
 function attrValue(text: string): string {
-  return escapeXml(text).replace(/"/g, '&quot;');
+  return escapeXml(xmlSafe(text)).replace(/"/g, '&quot;');
+}
+
+/** `'Ana''s list'!B200`: a sheet's name quoted, and a quote in it doubled. */
+function placeName(sheet: string, row: number, col: number): string {
+  return `'${sheet.replace(/'/g, "''")}'!${columnName(col)}${row + 1}`;
+}
+
+/**
+ * The links of a sheet, as the sheet lists them and its part of relationships holds
+ * them, and only those `carried` says. An address goes in as it is opened, so it leads
+ * where it led here. A place is named by the name its sheet is written under, which
+ * can be another than the one it was read by; `nameOf` has the names in lower case.
+ */
+function linksOf(sheet: Sheet, nameOf: Map<string, string>): { xml: string; rels: string } {
+  if (!sheet.links?.size) return { xml: '', rels: '' };
+  const ids = new Map<string, string>();
+  let xml = '';
+  let left = MOST_ON_A_SHEET;
+  for (const [key, link] of sheet.links) {
+    if (!carried(link)) continue;
+    if (left-- <= 0) break;
+    const [row, col] = key.split(',').map(Number) as [number, number];
+    const ref = `${columnName(col)}${row + 1}`;
+    if (link.url !== undefined) {
+      const { url } = outsideOf(link);
+      let id = ids.get(url);
+      if (!id) ids.set(url, (id = `rId${ids.size + 1}`));
+      xml += `<hyperlink ref="${ref}" r:id="${id}"/>`;
+    } else {
+      const { sheet: name, row: there, col: column } = link.place;
+      const written = name === null ? undefined : (nameOf.get(name.toLowerCase()) ?? name);
+      const place = written === undefined ? `${columnName(column)}${there + 1}` : placeName(written, there, column);
+      xml += `<hyperlink ref="${ref}" location="${attrValue(place)}"/>`;
+    }
+  }
+  const rels = [...ids]
+    .map(([url, id]) => `<Relationship Id="${id}" Type="${REL_NS}/hyperlink" Target="${attrValue(url)}" TargetMode="External"/>`)
+    .join('');
+  return { xml: `<hyperlinks>${xml}</hyperlinks>`, rels };
 }
 
 /**
@@ -96,7 +145,7 @@ class Formats {
   }
 }
 
-function sheetXml(sheet: Sheet, formats: Formats): string {
+function sheetXml(sheet: Sheet, formats: Formats, links: string): string {
   /* The cells, gathered per row and each row in order: Excel reads the file in
      that order and quietly misplaces what breaks it. */
   const rows = new Map<number, { col: number; xml: string }[]>();
@@ -113,13 +162,13 @@ function sheetXml(sheet: Sheet, formats: Formats): string {
     } else if (typeof cell.raw === 'boolean') {
       xml = `<c r="${ref}"${s} t="b"><v>${cell.raw ? 1 : 0}</v></c>`;
     } else if (cell.kind === 'error') {
-      xml = `<c r="${ref}"${s} t="e"><v>${escapeXml(String(cell.raw ?? cell.text))}</v></c>`;
+      xml = `<c r="${ref}"${s} t="e"><v>${escapeXml(xmlSafe(String(cell.raw ?? cell.text)))}</v></c>`;
     } else {
       /* Inline rather than shared: one string table for the whole workbook
          would make every identical value one entry, and a later edit of one
          cell would then reach every cell showing the same words. */
       const text = String(cell.raw ?? cell.text);
-      xml = `<c r="${ref}"${s} t="inlineStr"><is><t xml:space="preserve">${escapeXml(text)}</t></is></c>`;
+      xml = `<c r="${ref}"${s} t="inlineStr"><is><t xml:space="preserve">${escapeXml(xmlSafe(text))}</t></is></c>`;
     }
 
     const list = rows.get(row) ?? [];
@@ -158,9 +207,9 @@ function sheetXml(sheet: Sheet, formats: Formats): string {
 
   return (
     `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-    `<worksheet xmlns="${SHEET_NS}"><dimension ref="A1:${last}"/>` +
+    `<worksheet xmlns="${SHEET_NS}" xmlns:r="${REL_NS}"><dimension ref="A1:${last}"/>` +
     (cols ? `<cols>${cols}</cols>` : '') +
-    `<sheetData>${body}</sheetData>${merges}</worksheet>`
+    `<sheetData>${body}</sheetData>${merges}${links}</worksheet>`
   );
 }
 
@@ -177,20 +226,33 @@ export function buildXlsx(sheets: Sheet[]): Uint8Array {
 
   const used = new Set<string>();
   const names = sheets.map((sheet, index) => {
-    let name = (sheet.name || `Sheet${index + 1}`).replace(/[\\/?*[\]:]/g, ' ').slice(0, 31).trim();
+    // What XML cannot hold goes before the names are made unique, or two are one again.
+    let name = xmlSafe(xmlSafe(sheet.name || `Sheet${index + 1}`).replace(/[\\/?*[\]:]/g, ' ').slice(0, 31)).trim();
     if (!name) name = `Sheet${index + 1}`;
     let unique = name;
     for (let n = 2; used.has(unique.toLowerCase()); n++) {
-      unique = `${name.slice(0, 28)} ${n}`;
+      // A cut through a pair of halves leaves one, which goes now and not when it is written.
+      unique = `${xmlSafe(name.slice(0, 28))} ${n}`;
     }
     used.add(unique.toLowerCase());
     return unique;
   });
 
   const files: Record<string, Uint8Array> = {};
-  const sheetXmls = sheets.map((sheet) => sheetXml(sheet, formats));
-  sheetXmls.forEach((xml, index) => {
-    files[`xl/worksheets/sheet${index + 1}.xml`] = strToU8(xml);
+  /* A place names its sheet as a link is followed here: the first of that name,
+     whatever the case of its letters. */
+  const nameOf = new Map<string, string>();
+  sheets.forEach((sheet, index) => {
+    if (!nameOf.has(sheet.name.toLowerCase())) nameOf.set(sheet.name.toLowerCase(), names[index]!);
+  });
+  sheets.forEach((sheet, index) => {
+    const links = linksOf(sheet, nameOf);
+    files[`xl/worksheets/sheet${index + 1}.xml`] = strToU8(sheetXml(sheet, formats, links.xml));
+    if (links.rels) {
+      files[`xl/worksheets/_rels/sheet${index + 1}.xml.rels`] = strToU8(
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="${PKG_REL_NS}">${links.rels}</Relationships>`,
+      );
+    }
   });
 
   files['[Content_Types].xml'] = strToU8(

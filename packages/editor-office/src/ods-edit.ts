@@ -21,7 +21,8 @@
  */
 
 import type { Archive } from './ooxml.js';
-import { escapeXml, localName, scanTags } from './docx-edit.js';
+import { escapeXml, localName, scanTags, unescapeXml } from './docx-edit.js';
+import { rootNamespaces } from './odt-edit.js';
 
 /* ── reading the sheet's shape ───────────────────────────────────────── */
 
@@ -188,8 +189,133 @@ function isoDateOf(value: string): string | null {
   return `${year}-${pad(month)}-${pad(day)}`;
 }
 
-/** The rebuilt element. The value decides the type; style and merge are kept. */
-export function odsCellXml(cell: OdsCellSpan, value: string, repeat = 1): string {
+const TEXT_NS = 'urn:oasis:names:tc:opendocument:xmlns:text:1.0';
+
+/** What of a cell is not its text: a note to it, a picture in it. */
+const NOT_THE_TEXT = new Set(['note', 'annotation', 'frame']);
+
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+
+/**
+ * The address a cell's link has, for the cell retyped to lead where it did, as one in
+ * an `.xlsx` does: the first `text:a` in the cell's own paragraphs and not in a note
+ * to it, which is the one `cellAnchor` in `odf.ts` reads.
+ *
+ * The link is written anew, not copied: a tag copied out of its cell can carry a
+ * prefix the cell declared, and is then one the file no longer knows (the review of
+ * card 726). And the prefixes are read as the root binds them, so where anything
+ * below the root binds one again, or a DTD can say more than the tags do, what is
+ * meant cannot be told without parsing and the link goes rather than the file.
+ * `namespaces` is what `odsLinkable` said of the part.
+ */
+export function anchorOf(xml: string, cell: OdsCellSpan, namespaces: Map<string, string> | null): string | null {
+  if (!namespaces) return null;
+  const inText = (name: string) => {
+    const colon = name.indexOf(':');
+    return namespaces.get(colon < 0 ? '' : name.slice(0, colon)) === TEXT_NS;
+  };
+  const text = xml.slice(cell.start, cell.end);
+  const open: string[] = [];
+  for (const tag of scanTags(text)) {
+    if (tag.closing) {
+      open.pop();
+      continue;
+    }
+    if (
+      localName(tag.name) === 'a' &&
+      inText(tag.name) &&
+      open.length >= 2 &&
+      localName(open[1]!) === 'p' &&
+      inText(open[1]!) &&
+      !open.some((name) => NOT_THE_TEXT.has(localName(name)))
+    ) {
+      return hrefIn(text.slice(tag.start, tag.end), namespaces);
+    }
+    if (!tag.selfClosing) open.push(tag.name);
+  }
+  return null;
+}
+
+/**
+ * The prefixes of a part as its root binds them, where a link can be carried through a
+ * retype; null where it cannot. Once for all the edits of a save: they add no
+ * declarations, and a part of many megabytes is not gone through again for each.
+ */
+export function odsLinkable(xml: string): Map<string, string> | null {
+  const namespaces = rootNamespaces(xml);
+  if (namespaces.get('text') !== TEXT_NS || namespaces.get('xlink') !== XLINK_NS) return null;
+  return /<!DOCTYPE/i.test(xml) || boundBelowRoot(xml) ? null : namespaces;
+}
+
+/**
+ * Whether a cell rewritten here means in this part what it is written to mean. The
+ * cells are written as `office:`, `table:` and `text:`, so the root has to bind those
+ * three to OpenDocument; a file that binds them to something else parses, and the
+ * cell is then nothing to LibreOffice. A DTD can add rows the scan does not count,
+ * and a retype then lands on another row (the review of card 726). OpenDocument has
+ * no use for one.
+ */
+export function odsWritable(xml: string): boolean {
+  const namespaces = rootNamespaces(xml);
+  return (
+    namespaces.get('office') === OFFICE_NS &&
+    namespaces.get('table') === TABLE_NS &&
+    namespaces.get('text') === TEXT_NS &&
+    !/<!DOCTYPE/i.test(xml)
+  );
+}
+
+const OFFICE_NS = 'urn:oasis:names:tc:opendocument:xmlns:office:1.0';
+const TABLE_NS = 'urn:oasis:names:tc:opendocument:xmlns:table:1.0';
+
+/** The `xlink:href` of a tag, as a parser gives its value: the one LibreOffice follows. */
+function hrefIn(tag: string, namespaces: Map<string, string>): string | null {
+  const attribute = /\s([^\s=/>"']+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  for (let match = attribute.exec(tag); match; match = attribute.exec(tag)) {
+    const name = match[1]!;
+    const colon = name.indexOf(':');
+    if (colon < 0 || name.slice(colon + 1) !== 'href' || namespaces.get(name.slice(0, colon)) !== XLINK_NS) continue;
+    try {
+      // A parser makes one line end of CR LF, and then a space of every tab and line end.
+      return unescapeXml((match[2] ?? match[3] ?? '').replace(/\r\n?/g, '\n').replace(/[\t\n]/g, ' '));
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+let boundRead: { xml: string; below: boolean } | null = null;
+
+/** Whether anything but the root declares a namespace. Once per part. */
+function boundBelowRoot(xml: string): boolean {
+  if (boundRead?.xml === xml) return boundRead.below;
+  let below = false;
+  let root = true;
+  for (const tag of scanTags(xml)) {
+    if (tag.closing) continue;
+    if (root) {
+      root = false;
+      continue;
+    }
+    if (/\sxmlns(?::[^\s=/>]+)?\s*=/.test(xml.slice(tag.start, tag.end))) {
+      below = true;
+      break;
+    }
+  }
+  boundRead = { xml, below };
+  return below;
+}
+
+/** An attribute value as it is to be read back: what XML would otherwise make a space of, kept. */
+function attributeValue(text: string): string {
+  return escapeXml(text)
+    .replace(/"/g, '&quot;')
+    .replace(/[\t\n\r]/g, (ch) => `&#${ch.charCodeAt(0)};`);
+}
+
+/** The rebuilt element. The value decides the type; style, merge and link are kept. */
+export function odsCellXml(cell: OdsCellSpan, value: string, repeat = 1, href: string | null = null): string {
   const attrs =
     (cell.style ? ` table:style-name="${cell.style}"` : '') +
     (repeat > 1 ? ` table:number-columns-repeated="${repeat}"` : '') +
@@ -198,7 +324,8 @@ export function odsCellXml(cell: OdsCellSpan, value: string, repeat = 1): string
 
   if (value === '') return `<table:table-cell${attrs}/>`;
 
-  const shown = `<text:p>${escapeXml(value)}</text:p>`;
+  const words = escapeXml(value);
+  const shown = `<text:p>${href !== null ? `<text:a xlink:href="${attributeValue(href)}" xlink:type="simple">${words}</text:a>` : words}</text:p>`;
 
   const iso = isoDateOf(value);
   if (iso) {
@@ -261,7 +388,12 @@ function padding(count: number): string {
  * The parts either side keep their original bytes and carry the counts that are
  * left over.
  */
-export function applyOdsEdit(xml: string, spans: OdsTableSpans[], edit: OdsEdit): string {
+export function applyOdsEdit(
+  xml: string,
+  spans: OdsTableSpans[],
+  edit: OdsEdit,
+  namespaces: Map<string, string> | null = odsLinkable(xml),
+): string {
   const table = spans[edit.sheet];
   if (!table) return xml;
 
@@ -288,7 +420,7 @@ export function applyOdsEdit(xml: string, spans: OdsTableSpans[], edit: OdsEdit)
     const before = edit.col - c.col;
     const after = c.col + c.repeat - edit.col - 1;
     if (before > 0) body += withRepeat(xml, c, before);
-    body += odsCellXml(c, edit.value);
+    body += odsCellXml(c, edit.value, 1, anchorOf(xml, c, namespaces));
     if (after > 0) body += withRepeat(xml, c, after);
     written = c.col + c.repeat;
   }
@@ -328,7 +460,8 @@ export function applyOdsEdit(xml: string, spans: OdsTableSpans[], edit: OdsEdit)
  */
 export function applyOdsEdits(xml: string, edits: OdsEdit[]): string {
   let out = xml;
-  for (const edit of edits) out = applyOdsEdit(out, findOdsCells(out), edit);
+  const namespaces = odsLinkable(xml);
+  for (const edit of edits) out = applyOdsEdit(out, findOdsCells(out), edit, namespaces);
   return out;
 }
 

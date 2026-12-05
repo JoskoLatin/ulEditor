@@ -6,6 +6,9 @@
  * reader that stops at the cells shows a list of shops as a list of words. A
  * formula can be a link as well, and says so itself: `HYPERLINK("…";"…")`.
  *
+ * An `.ods` keeps the link in the cell, as a `text:a` (`odfLink`), and an `.xls` in an
+ * HLINK record after the cells (`xls.ts`); both come here to be laid over their cells.
+ *
  * The address comes from the file. Whether it is opened is decided as for every
  * link in the program (`opensOutside`, and Rust behind it).
  *
@@ -23,11 +26,20 @@ export type CellLink =
   | { url: string; place?: undefined }
   | { url?: undefined; place: { sheet: string | null; row: number; col: number } };
 
-/** One `<hyperlink>` as it stands in the sheet. */
+/** A cell by its row and column, both from 0. */
+interface At {
+  row: number;
+  col: number;
+}
+
+/** One `<hyperlink>` as it stands in the sheet, or an `.xls` HLINK record. */
 export interface RawLink {
-  ref: string;
+  /** `B5:C9` in an `.xlsx`; the corners themselves where a format counts them. */
+  ref: string | { from: At; to: At };
   /** The relationship that holds the address. */
   id: string | null;
+  /** The address itself, where a format keeps it in the link and not apart. */
+  address?: string;
   /** The place inside what it leads to. */
   location: string | null;
 }
@@ -81,6 +93,21 @@ function linkTo(address: string, location = ''): CellLink | null {
   return { url: location ? `${target}#${location.replace(/^#/, '')}` : target };
 }
 
+/**
+ * The link of an OpenDocument cell: `xlink:href` of the first `text:a` in it.
+ *
+ * A place there is `#'Ana''s list'.B200`, or `#B1` on the same sheet: a dot where
+ * Excel has an exclamation mark, and the sheet's name quoted the same way.
+ */
+export function odfLink(href: string): CellLink | null {
+  if (href.length > MAX_URL) return null;
+  const target = href.trim();
+  if (!target.startsWith('#')) return linkTo(target);
+  const first = target.slice(1).split(':')[0]!.replace(/\$/g, '');
+  const dot = first.lastIndexOf('.');
+  return placeOf(dot < 0 ? first : `${first.slice(0, dot)}!${first.slice(dot + 1)}`);
+}
+
 /** The link a formula makes of its cell, where the address is written in it and not worked out. */
 export function linkInFormula(formula: string): CellLink | null {
   const found = /^\s*HYPERLINK\(\s*"((?:[^"]|"")*)"\s*[,;)]/i.exec(formula);
@@ -103,8 +130,8 @@ export function readLinks(
 ): Map<string, CellLink> {
   const links = new Map<string, CellLink>();
   const known = new Map<string, Map<string, CellLink | null>>();
-  for (const { ref, id, location } of raw) {
-    const address = (id && addressOf(id)) || '';
+  for (const { ref, id, location, address: written } of raw) {
+    const address = written ?? ((id && addressOf(id)) || '');
     // Before they are looked up: long texts of one length all land in one place of a Map.
     if (address.length > MAX_URL || (location?.length ?? 0) > MAX_URL) continue;
     // Not used where the address is a place itself, and not to make each of them another.
@@ -115,9 +142,13 @@ export function readLinks(
     if (link === undefined) there.set(place, (link = linkTo(address, place)));
     if (!link) continue;
 
-    const [first, last] = ref.split(':');
-    const from = parseA1(first ?? '');
-    const to = last === undefined ? from : parseA1(last);
+    let from: At | null;
+    let to: At | null;
+    if (typeof ref === 'string') {
+      const [first, last] = ref.split(':');
+      from = parseA1(first ?? '');
+      to = last === undefined ? from : parseA1(last);
+    } else ({ from, to } = ref);
     if (!from || !to) continue;
     // Only where the sheet has cells: a link over a whole column is mostly over nothing.
     const bottom = Math.min(Math.max(from.row, to.row), sheet.rows - 1);
@@ -134,4 +165,16 @@ export function readLinks(
     }
   }
   return links;
+}
+
+/** Excel's own limit, which a workbook written here keeps to. */
+export const MOST_ON_A_SHEET = 65_530;
+
+/**
+ * Whether a link goes into a workbook this program writes: a place in it, or an address
+ * it would open itself. A path to a file or a share leads Excel to send who is asking,
+ * and a written file has no mark of where it came from to make Excel ask first.
+ */
+export function carried(link: CellLink): boolean {
+  return link.url === undefined || outsideOf(link).opens;
 }

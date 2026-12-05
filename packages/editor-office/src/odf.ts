@@ -79,7 +79,8 @@ import {
   type OdtRow,
   type OdtStyles,
 } from './odt-edit.js';
-import { MAX_COLS, MAX_ROWS, truncationNote, type Cell, type Merge, type Sheet, type Workbook } from './xlsx.js';
+import { MOST_LINKS, linkInFormula, odfLink, type CellLink } from './sheet-links.js';
+import { MAX_COLS, MAX_FORMULA_CHARS, MAX_ROWS, truncationNote, type Cell, type Merge, type Sheet, type Workbook } from './xlsx.js';
 
 /**
  * A cell repeated with content is written out that many times; one repeated
@@ -447,6 +448,38 @@ function readCell(node: Element, formats: Map<string, string>): Cell | null {
   return text ? { text, kind: 'text', raw: text, ...common } : null;
 }
 
+/** What of a cell is not its text: a note to it, a picture in it. */
+const NOT_THE_TEXT = new Set(['note', 'annotation', 'frame']);
+
+/**
+ * The first `text:a` in the paragraphs of a cell, as `ods-edit.ts` finds it to keep it
+ * on a retype: in one of the cell's own paragraphs, and not in a note to it. Gone
+ * through without recursion, because how deep a file nests is up to the file.
+ */
+export function cellAnchor(cell: Element): Element | null {
+  for (const paragraph of children(cell, 'p')) {
+    if (paragraph.namespaceURI !== TEXT_NS) continue;
+    const left: Element[] = [...paragraph.children].reverse();
+    for (let el = left.pop(); el; el = left.pop()) {
+      if (el.localName === 'a' && el.namespaceURI === TEXT_NS) return el;
+      if (NOT_THE_TEXT.has(el.localName)) continue;
+      for (let i = el.children.length - 1; i >= 0; i--) left.push(el.children[i]!);
+    }
+  }
+  return null;
+}
+
+/** Where a cell leads: its first link, or a `HYPERLINK` with the address written in it. */
+function linkOfCell(node: Element): CellLink | null {
+  const anchor = cellAnchor(node);
+  // The `xlink:href`, which LibreOffice follows, and not any other attribute of that name.
+  const link = anchor ? odfLink(anchor.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? '') : null;
+  if (link) return link;
+  const formula = attr(node, 'formula');
+  // The address before `plainFormula` has made a comma of every semicolon, in it as well.
+  return formula && formula.length <= MAX_FORMULA_CHARS ? linkInFormula(formula.replace(/^(?:of:)?=/, '')) : null;
+}
+
 /** Rows sit inside grouping and header wrappers as often as directly in the table. */
 function rowsOf(node: Element): Element[] {
   const out: Element[] = [];
@@ -473,8 +506,10 @@ function readTable(
   formats: Map<string, string>,
   widthByStyle: Map<string, number>,
   index: number,
+  budget: { links: number },
 ): { sheet: Sheet; truncated: boolean } {
   const cells = new Map<string, Cell>();
+  const links = new Map<string, CellLink>();
   const merges: Merge[] = [];
   const widths = new Map<number, number>();
   let maxRow = 0;
@@ -490,6 +525,7 @@ function readTable(
     }
   }
 
+  const linkOf = new Map<Element, CellLink | null>();
   let row = 0;
   for (const rowNode of rowsOf(node)) {
     if (row >= MAX_ROWS) {
@@ -529,9 +565,13 @@ function readTable(
 
         const spanCols = Math.max(1, attrNum(cellNode, 'number-columns-spanned') ?? 1);
         const spanRows = Math.max(1, attrNum(cellNode, 'number-rows-spanned') ?? 1);
+        // Once for the cell, however many times it is repeated, and only while any are left.
+        let link = linkOf.get(cellNode);
+        if (link === undefined) linkOf.set(cellNode, (link = budget.links > 0 ? linkOfCell(cellNode) : null));
 
         for (let i = 0; i < Math.min(repeat, MAX_REPEAT) && x < MAX_COLS; i++, x++) {
           cells.set(`${y},${x}`, cell);
+          if (link && budget.links-- > 0) links.set(`${y},${x}`, link);
           if (y > maxRow) maxRow = y;
           if (x > maxCol) maxCol = x;
           if (spanCols > 1 || spanRows > 1) {
@@ -556,6 +596,7 @@ function readTable(
       cells,
       merges,
       widths,
+      ...(links.size > 0 ? { links } : {}),
     },
     truncated,
   };
@@ -575,14 +616,16 @@ export function readOds(bytes: Uint8Array): Workbook {
 
   const sheets: Sheet[] = [];
   const notes = new Set<string>();
+  const budget = { links: MOST_LINKS };
 
   for (const node of children(opened.body, 'table')) {
-    const { sheet, truncated } = readTable(node, formats, widthByStyle, sheets.length);
+    const { sheet, truncated } = readTable(node, formats, widthByStyle, sheets.length, budget);
     if (truncated) {
       notes.add(truncationNote());
     }
     sheets.push(sheet);
   }
+  if (budget.links < 0) notes.add('Only the first 200,000 links of a workbook are shown.');
 
   if (sheets.length === 0) throw new Error(t('The workbook has no readable sheet.'));
 
