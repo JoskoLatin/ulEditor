@@ -85,6 +85,29 @@ async function makeLinkedPdf() {
   return pdf.save();
 }
 
+/**
+ * The same circle, reached by a form: a field whose widget says it is on the lost page.
+ * pdf.js asks which page that is while it reads the page's annotations, before anything
+ * is drawn, and asked it round the circle for ever (card 719).
+ */
+async function makeCircularForm() {
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const page = pdf.addPage([400, 600]);
+  page.drawText('obrazac', { x: 50, y: 500, size: 20, font });
+  const { context } = pdf;
+  const [one, two, lost] = [context.nextRef(), context.nextRef(), context.nextRef()];
+  context.assign(one, context.obj({ Type: 'Pages', Parent: two, Kids: [lost, two], Count: 1 }));
+  context.assign(two, context.obj({ Type: 'Pages', Parent: one, Kids: [one], Count: 1 }));
+  context.assign(lost, context.obj({ Type: 'Page', Parent: one, MediaBox: [0, 0, 10, 10] }));
+  const field = context.register(
+    context.obj({ Type: 'Annot', Subtype: 'Widget', FT: 'Tx', T: PDFString.of('ime'), Rect: [50, 400, 250, 430], P: lost }),
+  );
+  page.node.set(PDFName.of('Annots'), context.obj([field]));
+  pdf.catalog.set(PDFName.of('AcroForm'), context.obj({ Fields: [field] }));
+  return pdf.save();
+}
+
 const browser = await chromium.launch();
 const errors = [];
 try {
@@ -237,6 +260,21 @@ try {
     return document.activeElement === el;
   });
   check('with the highlighter neither the pointer nor the keyboard reaches a link', (await opened()).length === 3 && !reachable);
+
+  /* A form whose field names a page in a circle: drawn, and the window still answers. */
+  await page.evaluate((bytes) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(new File([new Uint8Array(bytes)], 'obrazac.pdf'));
+    window.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
+  }, [...(await makeCircularForm())]);
+  const drawn = await page
+    .locator('.ul-pdf-page[data-rendered="true"]:visible')
+    .first()
+    .waitFor({ timeout: 15_000 })
+    .then(() => true)
+    .catch(() => false);
+  const words = drawn ? await page.locator('.ul-pdf-page:visible .ul-pdf-text').first().innerText().catch(() => '') : '';
+  check('a form whose field names a page in a circle is drawn', drawn && words.includes('obrazac'), words.slice(0, 40) || 'not drawn in 15 s');
 
   check('the window is still the application', page.url() === home, page.url());
   check('no error in the page', errors.length === 0, errors.join(' | '));

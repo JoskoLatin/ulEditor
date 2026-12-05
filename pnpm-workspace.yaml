@@ -9,3 +9,10 @@ allowBuilds:
   # and fetches nothing. The OCR core comes from `tesseract.js-core` through
   # tools/ocr-assets.mjs. Said here as false so the install is not left asking.
   tesseract.js: false
+# pdf.js 4.10 asks which page a form field is on by walking up the page tree with
+# nothing to stop it going round: a tree whose parents are each other's kept the
+# worker busy for ever, and the document never drew (card 719). The patch is the
+# guard pdf.js 6.x has, in build/pdf.worker.mjs, the worker this program loads.
+# Remove it with the move to a pdf.js that has it.
+patchedDependencies:
+  pdfjs-dist@4.10.38: patches/pdfjs-dist@4.10.38.patch

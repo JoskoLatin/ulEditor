@@ -1,0 +1,38 @@
+diff --git a/build/pdf.worker.mjs b/build/pdf.worker.mjs
+index 92eba689bfddc9b642260a0fd2763e4f85f3ab3c..81a893e9d4455dd01425b0db81536cdd12620467 100644
+--- a/build/pdf.worker.mjs
++++ b/build/pdf.worker.mjs
+@@ -37367,7 +37367,11 @@ class Catalog {
+               throw new FormatError("Kid node must be a dictionary.");
+             }
+             if (obj.has("Count")) {
+-              total += obj.get("Count");
++              const count = obj.get("Count");
++              if (!Number.isInteger(count) || count < 0) {
++                throw new FormatError("Count must be a (positive) integer.");
++              }
++              total += count;
+             } else {
+               total++;
+             }
+@@ -37382,12 +37386,20 @@ class Catalog {
+       });
+     }
+     let total = 0;
++    const visited = new RefSet();
++    visited.put(pageRef);
+     const next = ref => pagesBeforeRef(ref).then(args => {
+       if (!args) {
+         this.pageIndexCache.put(pageRef, total);
+         return total;
+       }
+       const [count, parentRef] = args;
++      if (parentRef instanceof Ref) {
++        if (visited.has(parentRef)) {
++          throw new FormatError("Pages tree contains circular reference.");
++        }
++        visited.put(parentRef);
++      }
+       total += count;
+       return next(parentRef);
+     });
