@@ -368,6 +368,16 @@ check('whatever its case', convertedName('CJENIK.XLS') === 'CJENIK.xlsx', conver
   const book = readXls(makeXls({ sheetCopies: 300, sheetRecords: cells }));
   const took = Date.now() - began;
   check('a sheet named three hundred times is read once', book.sheets.length === 1 && book.sheets[0].cells.get('309,0')?.text === 'red 299', `${book.sheets.length} sheets, ${took} ms`);
+  // Each named at another of its own records: every one of them is the rest of the sheet again.
+  const each = readXls(makeXls({ sheetCopies: 300, everyRecord: true, sheetRecords: cells }));
+  const all = each.sheets.reduce((n, sheet) => n + sheet.cells.size, 0);
+  check('and one named at each of its records is read once as well', each.sheets.length === 1 && all === book.sheets[0].cells.size, `${each.sheets.length} sheets, ${all} cells`);
+  /* A sheet within a sheet within a sheet, each named, the innermost first: each that
+     began outside one already read would read it all again. */
+  const BOF = [0x0809, [0x00, 0x06, 0x10, 0x00, ...new Array(12).fill(0)]];
+  const nested = readXls(makeXls({ sheetCopies: 512, everyRecord: 'backwards', sheetRecords: [...Array(100).fill(BOF), ...cells, ...Array(100).fill([0x000a, []])] }));
+  const inAll = nested.sheets.reduce((n, sheet) => n + sheet.cells.size, 0);
+  check('and so is one with sheets inside it, named from the inside out', inAll === book.sheets[0].cells.size, `${nested.sheets.length} sheets, ${inAll} cells`);
 }
 
 const failed = checks.filter((c) => !c.passed);

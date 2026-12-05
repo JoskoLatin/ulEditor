@@ -904,7 +904,10 @@ export function makeXls(opts = {}) {
   // `sheetCopies`: as many sheet records, every one of them pointing at the one sheet.
   const copies = opts.sheetCopies ?? 1;
   const sheetOffset = globals.length + boundsheetLen * copies + 4; // + the EOF record
+  /** Where each sheet record's offset is, for `everyRecord` to point them elsewhere. */
+  const named = [];
   for (let i = 0; i < copies; i++) {
+    named.push(globals.length + 4);
     globals.push(...rec(0x0085, [...u32(sheetOffset), ...u16(0), sheetNameBytes.length, 0x00, ...sheetNameBytes]));
   }
   globals.push(...rec(0x000a, []));
@@ -928,6 +931,15 @@ export function makeXls(opts = {}) {
   // What a check adds, as [id, payload]: more cells, links.
   for (const [id, payload] of opts.sheetRecords ?? []) sheet.push(...rec(id, payload));
   sheet.push(...rec(0x000a, []));
+
+  // `everyRecord`: the sheet records point at the sheet's own records, one after another.
+  if (opts.everyRecord) {
+    const starts = [];
+    for (let at = 0; at < sheet.length; at += 4 + sheet[at + 2] + (sheet[at + 3] << 8)) starts.push(at);
+    // 'backwards': from the last of them to the first, so each begins before one already read.
+    const at = (i) => (opts.everyRecord === 'backwards' ? starts.length - 1 - (i % starts.length) : i % starts.length);
+    named.forEach((where, i) => globals.splice(where, 4, ...u32(sheetOffset + starts[at(i)])));
+  }
 
   /* The stream, padded past the 4096-byte mini-stream cutoff so it may legally
      live in ordinary sectors and the fixture needs no mini FAT at all. One FAT

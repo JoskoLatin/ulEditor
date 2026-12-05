@@ -404,15 +404,16 @@ export function readXls(bytes: Uint8Array): Workbook {
   let truncated = false;
   const budget = { links: MOST_LINKS };
 
-  /* A sheet read once, however many sheet records point at it. A file of 0.4 MB
-     that named one sheet four hundred times took a gigabyte and seven seconds
-     (the review of card 726, card 731), as an .xlsx did before card 530. */
-  const seen = new Set<number>();
+  /* Every record read once, by whichever sheet comes to it first. A file of 0.4 MB
+     that named one sheet four hundred times took a gigabyte and seven seconds (the
+     review of card 726, card 731), as an .xlsx did before card 530; and a sheet named
+     at each of its own records, one after another, is the same sheet over again. A
+     sheet begins where a BOF record is, and stops where another has been. */
+  const read = new Uint8Array(records.length);
   for (const bound of bounds) {
-    if (!bound.worksheet || seen.has(bound.offset)) continue;
+    if (!bound.worksheet) continue;
     const from = byOffset.get(bound.offset);
-    if (from === undefined) continue;
-    seen.add(bound.offset);
+    if (from === undefined || read[from] || records[from]!.id !== 0x0809) continue;
 
     const cells = new Map<string, Cell>();
     const merges: Merge[] = [];
@@ -448,7 +449,8 @@ export function readXls(bytes: Uint8Array): Workbook {
     };
 
     let depth = 0;
-    for (let index = from; index < records.length; index++) {
+    for (let index = from; index < records.length && !read[index]; index++) {
+      read[index] = 1;
       const record = records[index]!;
       if (record.id === 0x0809) depth += 1;
       if (record.id === 0x000a) {
