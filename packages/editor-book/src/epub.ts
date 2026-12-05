@@ -193,6 +193,19 @@ function resolveHref(base: string, href: string): string {
 
 /* ── chapter content ─────────────────────────────────────────────────── */
 
+/** Attributes a page fetches by, whatever element they are on. */
+const FETCHES = new Set(['src', 'srcset', 'href', 'background', 'poster', 'data', 'lowsrc', 'dynsrc', 'action', 'formaction', 'ping']);
+
+/**
+ * SVG attributes whose value can be a `url(…)`, in more ways than a pattern can know:
+ * escaped, quoted, `image-set(…)` with no `url` in it at all (the review of card 729).
+ * A value stays only as a colour or a reference into the page, `url(#gradient)`;
+ * anything else with a parenthesis or a backslash in it goes.
+ */
+const REFERS = new Set(['fill', 'stroke', 'mask', 'clip-path', 'marker-start', 'marker-mid', 'marker-end', 'filter', 'color-profile']);
+const LOCAL = /url\(\s*(['"]?)#[^'"()\\\s]*\1\s*\)/gi;
+const COLOUR = /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/gi;
+
 /**
  * XHTML → safe, self-contained DOM.
  *
@@ -217,30 +230,52 @@ function buildBody(
   const fragment = DOMPurify.sanitize(parsed.body?.innerHTML ?? '', {
     RETURN_DOM_FRAGMENT: true,
     ADD_ATTR: ['epub:type', 'target'],
-    FORBID_TAGS: ['style', 'link', 'form', 'input', 'button', 'audio', 'video'],
-    FORBID_ATTR: ['style'],
+    // A template's content is a document of its own, which none of the loops below go into.
+    // And animation, which can set any of them later; DOMPurify drops it, and so does this.
+    FORBID_TAGS: ['style', 'link', 'form', 'input', 'button', 'audio', 'video', 'source', 'feImage', 'template', 'animate', 'set'],
+    FORBID_ATTR: ['style', 'srcset', 'background', 'poster'],
   });
 
   const body = document.createElement('div');
   body.className = 'ul-book-chapter';
-  // Null for a chapter that is a frameset. One of those is no reason not to open the book.
-  if (fragment) body.appendChild(fragment);
-
   const base = dirname(chapterPath);
 
-  for (const img of [...body.querySelectorAll('img')]) {
-    const src = img.getAttribute('src');
-    const blob = src ? blobs.get(resolvePath(base, src)) : undefined;
-    if (blob) img.setAttribute('src', blob);
-    else img.remove();
-  }
+  /* Done while the chapter is still in the document it was cleaned in, where nothing
+     is fetched. Taken into this one, an image asks for its address at once, before
+     any loop after it could take it out (the review of card 716, card 729). */
+  // Null for a chapter that is a frameset. One of those is no reason not to open the book.
+  if (fragment) {
+    for (const img of [...fragment.querySelectorAll('img')]) {
+      const src = img.getAttribute('src');
+      const blob = src ? blobs.get(resolvePath(base, src)) : undefined;
+      if (blob) img.setAttribute('src', blob);
+      else img.remove();
+    }
 
-  // SVG `<image xlink:href>` — a common cover in older books.
-  for (const image of [...body.querySelectorAll('image')]) {
-    const href = image.getAttribute('href') ?? image.getAttribute('xlink:href');
-    const blob = href ? blobs.get(resolvePath(base, href)) : undefined;
-    if (blob) image.setAttribute('href', blob);
-    else image.remove();
+    // SVG `<image xlink:href>` — a common cover in older books.
+    for (const image of [...fragment.querySelectorAll('image')]) {
+      const href = image.getAttribute('href') ?? image.getAttribute('xlink:href');
+      const blob = href ? blobs.get(resolvePath(base, href)) : undefined;
+      if (blob) image.setAttribute('href', blob);
+      else image.remove();
+    }
+
+    /* Whatever else could ask for something: an address on anything but a link, a
+       picture of the book's own or a place in the page itself. */
+    for (const el of [...fragment.querySelectorAll('*')]) {
+      for (const { name, localName, value } of [...el.attributes]) {
+        if (REFERS.has(localName) && /[\\(]/.test(value.replace(LOCAL, '').replace(COLOUR, ''))) {
+          el.removeAttribute(name);
+          continue;
+        }
+        if (!FETCHES.has(localName)) continue;
+        if (localName === 'href' && el.localName === 'a') continue;
+        if (localName === 'href' && value.trimStart().startsWith('#')) continue;
+        if (value.startsWith('blob:') && (el.localName === 'img' || el.localName === 'image')) continue;
+        el.removeAttribute(name);
+      }
+    }
+    body.appendChild(fragment);
   }
 
   for (const link of [...body.querySelectorAll('a[href]')]) {

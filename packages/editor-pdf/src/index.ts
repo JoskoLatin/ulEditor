@@ -91,6 +91,16 @@ import {
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 
+/* pdf.js runs on this thread instead of its worker where `window.pdfjsWorker` has a
+   handler, and keeps to that for the session. An element of a Markdown file or a book
+   named `pdfjsWorker` is such a property of the window, and every PDF failed to open
+   after it until the program was started again (the review of card 729). Its own
+   property, which no element shadows. Writable: where no worker can start, pdf.js
+   runs its worker here and sets this itself, and a read-only one stopped every PDF. */
+if (typeof window !== 'undefined' && !Object.getOwnPropertyDescriptor(window, 'pdfjsWorker')) {
+  Object.defineProperty(window, 'pdfjsWorker', { value: undefined, writable: true, configurable: false });
+}
+
 const ZOOM_STEPS = [0.5, 0.67, 0.8, 1, 1.25, 1.5, 2, 3, 4];
 const MARGIN = 48;
 /** Below this many pixels of drag we take it that the user merely clicked. */

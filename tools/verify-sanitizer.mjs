@@ -18,6 +18,7 @@
  */
 
 import { chromium } from 'playwright';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 
 import { makeEpub } from './fixtures.mjs';
@@ -62,6 +63,14 @@ const FOREIGN = [
   '<video src="https://example.com/v.mp4" autoplay="autoplay"></video>',
   '<audio src="https://example.com/a.mp3" autoplay="autoplay"></audio>',
   '<img src="https://example.com/outside.png" alt="outside"/>',
+  // Each of these fetches from outside by another way (card 729).
+  '<img srcset="https://example.com/srcset.png 2x" src="nema.png" alt="srcset"/>',
+  '<picture><source srcset="https://example.com/source.png"/><img src="nema.png" alt="picture"/></picture>',
+  '<table background="https://example.com/background.png"><tr><td>t</td></tr></table>',
+  '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="https://example.com/svg-image.png" width="10" height="10"/><filter id="f"><feImage href="https://example.com/fe-image.png"/></filter><rect width="10" height="10" filter="url(#f)"/><use href="https://example.com/use.svg#x"/></svg>',
+  // A value that is an address, in more ways than a pattern knows (the review of card 729).
+  '<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="10" height="10" mask="url(https://example.com/mask.svg#m)"/><rect width="5" height="5" fill="\\75rl(https://example.com/escaped.svg#p)"/><rect width="4" height="4" stroke="url( \'https://example.com/quoted.svg#s\' )"/><rect width="3" height="3" clip-path="url(//example.com/relative.svg#c)"/><rect width="2" height="2" mask="image-set(\'https://example.com/set.png\' 1x)"/></svg>',
+  '<template><img src="https://example.com/template.png" alt="t"/></template>',
 ];
 
 /** What must not be in a page made of a document, as a list of what is. */
@@ -83,7 +92,20 @@ function hostileIn(root) {
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
-  await page.route('https://example.com/**', (route) => route.abort());
+  /* What a page asked for from outside: by the route where nothing stops it, and by the
+     policy where that does. A book has no business asking at all. */
+  const outside = [];
+  // Anything not of the program itself, by any protocol: one without its own went out as http.
+  await page.route((address) => !address.href.startsWith(url), (route) => {
+    outside.push(route.request().url());
+    return route.abort();
+  });
+  await page.addInitScript(() => {
+    window.__refused = [];
+    document.addEventListener('securitypolicyviolation', (event) => window.__refused.push(event.blockedURI), true);
+  });
+  // Every request out, and every address the policy refused: not only those to one host.
+  const asked = async () => [...outside.splice(0), ...(await page.evaluate(() => window.__refused.splice(0))).filter((one) => /^(?:https?:)?\/\//.test(one))];
 
   /* The one drawing diagrams, under the names its file is asked for by, whichever
      server this is. */
@@ -135,6 +157,63 @@ try {
 
   check('nor does it dress the program', (await preview.locator('style').count()) === 0 && (await page.locator('.titlebar').isVisible()));
 
+  /* An element of that id is a property of the window, and the browser build asked the
+     window whether it was the app (card 729). */
+  await drop('desktop.md', strToU8('# Desktop\n\n<div id="__TAURI_INTERNALS__">x</div>\n'));
+  await page.locator('.ul-md-preview:visible h1', { hasText: 'Desktop' }).waitFor({ timeout: 20_000 });
+  /* What shows it: the library, which only the app has, among the views once they are
+     drawn again. */
+  const library = '[aria-label^="Library"], [title^="Library"], [aria-label^="Knjižnica"], [title^="Knjižnica"]';
+  const before = await page.locator(library).count();
+  await page.setViewportSize({ width: 1380, height: 900 });
+  for (let i = 0; i < 2; i++) await page.keyboard.press('Control+B');
+  await page.waitForTimeout(400);
+  const posing = { property: await page.evaluate(() => '__TAURI_INTERNALS__' in window), library: await page.locator(library).count() };
+  await page.setViewportSize({ width: 1400, height: 900 });
+  check('nor does it make the browser take itself for the app', posing.property && posing.library === 0 && before === 0, JSON.stringify({ before, ...posing }));
+
+  /* Elements named for what pdf.js looks for on the window: it then ran on this thread,
+     failed, and kept failing for every PDF until the program was started again. */
+  await drop('pdfjs.md', strToU8('# PDF\n\n<a id="pdfjsWorker"></a><a id="pdfjsWorker" name="WorkerMessageHandler">x</a>\n'));
+  await page.locator('.ul-md-preview:visible h1', { hasText: 'PDF' }).waitFor({ timeout: 20_000 });
+  const pdf = await PDFDocument.create();
+  pdf.addPage([200, 200]).drawText('stranica', { x: 20, y: 100, size: 20, font: await pdf.embedFont(StandardFonts.Helvetica) });
+  await drop('nakon.pdf', await pdf.save());
+  const opened = await page
+    .locator('.ul-pdf-page[data-rendered="true"]:visible')
+    .first()
+    .waitFor({ timeout: 20_000 })
+    .then(() => true, () => false);
+  check('nor can it stop a PDF from opening after it', opened);
+
+  /* Where no worker can start, pdf.js runs its own on this thread and names itself on
+     the window, which the guard above must let it do. */
+  {
+    const bare = await browser.newPage({ viewport: { width: 1000, height: 800 } });
+    await bare.addInitScript(() => {
+      window.Worker = function () {
+        throw new Error('no workers here');
+      };
+    });
+    await bare.goto(url);
+    await bare.waitForSelector('.welcome', { timeout: 30_000 });
+    await bare.evaluate(
+      ([fileName, data]) => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([new Uint8Array(data)], fileName));
+        window.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
+      },
+      ['bez-workera.pdf', [...(await pdf.save())]],
+    );
+    const without = await bare
+      .locator('.ul-pdf-page[data-rendered="true"]:visible')
+      .first()
+      .waitFor({ timeout: 20_000 })
+      .then(() => true, () => false);
+    check('and a PDF opens where no worker can start', without);
+    await bare.close();
+  }
+
   /* A link over the whole window, and nothing to be seen of it. It is opened without a
      question, so a click on the menu was a visit to whoever wrote the file. */
   await drop('preko.md', strToU8('# Preko\n\n<a class="cover" href="https://example.com/" style="position:fixed;inset:-9999px;z-index:2147483647;opacity:0">x</a>\n\n' + 'tekst '.repeat(3000)));
@@ -184,7 +263,8 @@ try {
     parts[path] = strToU8(change(strFromU8(parts[path])));
     return zipSync(parts);
   };
-  const body = `<body><h1>Prije</h1>${[...FOREIGN, ...HOSTILE].join('\n')}<p>Poslije <strong>toga</strong>.</p></body>`;
+  // A link out of the book stays one: what is taken out is what fetches, not what is followed.
+  const body = `<body><h1>Prije</h1>${[...FOREIGN, ...HOSTILE].join('\n')}<p><a class="van" href="https://example.com/van">van</a></p><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><linearGradient id="prijelaz"><stop offset="0" stop-color="red"/></linearGradient></defs><rect class="boja" width="10" height="10" fill="url(#prijelaz)"/></svg><p>Poslije <strong>toga</strong>.</p></body>`;
   const ways = {
     'a book': (source) => source.replace(/<body[\s\S]*<\/body>/, () => body),
     // One that is no XHTML is read as HTML, which is another parser.
@@ -198,6 +278,7 @@ try {
     'a book with an empty frameset': (source) => source.replace(/<body[\s\S]*<\/body>/, () => '<body><frameset><frame src="a.html"/></frameset></body>'),
   };
   for (const [what, change] of Object.entries(ways)) {
+    await asked();
     await drop(`${what.replace(/ /g, '-')}.epub`, chapters(change));
     const book = page.locator('.ul-book:visible');
     await page.locator('.tab', { hasText: what.replace(/ /g, '-') }).waitFor({ timeout: 20_000 });
@@ -211,8 +292,15 @@ try {
     const foreign = await book
       .locator('.ul-book-chapter')
       .first()
-      .evaluate((el) => [...el.querySelectorAll('style, [style], button, video, audio, img:not([src^="blob:"])')].map((one) => one.localName).join(' '));
+      .evaluate((el) => [...el.querySelectorAll('style, [style], button, video, audio, template, img:not([src^="blob:"])')].map((one) => one.localName).join(' '));
     check('nor is there anything that is not of a book', foreign === '', foreign);
+    const fetched = await asked();
+    check('and nothing is asked for from outside, not even once', fetched.length === 0, [...new Set(fetched)].join(' '));
+    // Not where the picture before it swallowed it.
+    if (!what.includes('mixed')) {
+      check('while a link out of it is one still', (await book.locator('.ul-book-chapter a.van[href="https://example.com/van"]').count()) === 1);
+      check('and a colour that leads into the page stays', (await book.locator('.ul-book-chapter rect.boja[fill="url(#prijelaz)"]').count()) === 1);
+    }
   }
   check('the page is where it was', page.url().startsWith(url), page.url());
 } finally {

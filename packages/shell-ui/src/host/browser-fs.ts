@@ -325,7 +325,7 @@ export class BrowserFileSystem implements VirtualFileSystem {
   /* — dijalozi — */
 
   async pickFiles(opts?: { multiple?: boolean; extensions?: string[] }): Promise<DocumentHandle[]> {
-    if (!picker.showOpenFilePicker) throw new Error(t('This browser cannot open files.'));
+    if (typeof picker.showOpenFilePicker !== 'function') throw new Error(t('This browser cannot open files.'));
 
     const types = acceptFor(opts?.extensions);
     const handles = await picker.showOpenFilePicker(
@@ -342,7 +342,7 @@ export class BrowserFileSystem implements VirtualFileSystem {
   }
 
   async pickDirectory(): Promise<DirectoryEntry | null> {
-    if (!picker.showDirectoryPicker) throw new Error(t('This browser cannot open folders.'));
+    if (typeof picker.showDirectoryPicker !== 'function') throw new Error(t('This browser cannot open folders.'));
     const handle = await picker.showDirectoryPicker({ mode: 'readwrite' });
     const uri = await this.#rootUri(handle);
     // Kept for the next visit (host/root-store.ts); the permission is not.
@@ -434,7 +434,8 @@ export class BrowserFileSystem implements VirtualFileSystem {
   }
 
   async pickSaveTarget(suggestedName: string, extensions?: string[]): Promise<Uri | null> {
-    if (!picker.showSaveFilePicker) return null;
+    // As a function: an element of that name is truthy, in a browser that has no picker.
+    if (typeof picker.showSaveFilePicker !== 'function') return null;
     const types = acceptFor(extensions);
     const handle = await picker.showSaveFilePicker(types ? { suggestedName, types } : { suggestedName });
     const uri = `ul:file/${this.#looseCounter++}/${handle.name}`;

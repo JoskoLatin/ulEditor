@@ -102,8 +102,16 @@ export function unframe(all: Uint8Array): { reading: number; bytes: Uint8Array }
   return { reading, bytes: all.subarray(8) };
 }
 
+/**
+ * Asked once, as the module loads, before any document is on the page: Tauri puts it
+ * there before the first script. Asked later, an element of a document with that `id`
+ * is a property of `window` as well, and the browser build took itself for the app
+ * (card 729).
+ */
+const TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
 export function isTauri(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  return TAURI;
 }
 
 /** The shape `ul_core::vfs::Stat` returns. */
