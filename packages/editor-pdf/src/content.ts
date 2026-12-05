@@ -800,6 +800,8 @@ export interface MarkedContent {
   shared: PDFDict | null;
   /** The number the structure tree knows this content by. */
   mcid: number | null;
+  /** Properties of a shape this does not rewrite: a page with one is not changed. */
+  malformed?: true;
 }
 
 /** The marked content open at some point: the innermost, and what it stands in. A
@@ -1470,18 +1472,30 @@ export function mayDrawText(start: PDFObject | undefined): boolean {
 function markFrom(operands: Token[], properties: unknown): MarkedContent {
   const first = operands.find((o) => o.kind === 'dict-open');
   if (first) {
-    const last = operands[operands.length - 1]!;
+    /* A tag and then the dictionary, ending where the operands do. A dictionary
+       inside an array before it had its range run over the array's end, and the
+       page drew nothing after a retype (the review of card 720). */
+    const malformed = { inline: null, shared: null, mcid: null, malformed: true } as const;
+    if (operands[0]?.kind !== 'name' || operands[1] !== first) return malformed;
     let mcid: number | null = null;
     let depth = 0;
-    operands.forEach((token, i) => {
+    let end = -1;
+    for (let i = 1; i < operands.length && end < 0; i++) {
+      const token = operands[i]!;
       if (token.kind === 'dict-open' || token.kind === 'array-open') depth++;
-      else if (token.kind === 'dict-close' || token.kind === 'array-close') depth--;
-      else if (token.kind === 'name' && token.value === 'MCID' && depth === 1) {
+      else if (token.kind === 'dict-close' || token.kind === 'array-close') {
+        if (--depth === 0) end = i;
+      } else if (token.kind === 'name' && token.value === 'MCID' && depth === 1) {
         const value = operands[i + 1];
-        if (value?.kind === 'number') mcid = value.value;
+        // Written back as a number: one no number can be written as is no MCID this keeps.
+        if (value?.kind === 'number') {
+          if (!Number.isSafeInteger(value.value) || value.value < 0) return malformed;
+          mcid = value.value;
+        }
       }
-    });
-    return { inline: { start: first.start, end: last.end }, shared: null, mcid };
+    }
+    if (end !== operands.length - 1) return malformed;
+    return { inline: { start: first.start, end: operands[end]!.end }, shared: null, mcid };
   }
 
   const names = operands.filter((o) => o.kind === 'name');

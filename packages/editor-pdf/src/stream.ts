@@ -42,24 +42,37 @@ export function adjustmentFor(advance: number, operation: TextOperation): number
   return -(1000 * advance) / scale;
 }
 
-/** Replaces byte ranges, from the end backwards so the offsets do not shift. */
+/**
+ * Replaces byte ranges, in one pass: the stream copied once, whatever the number
+ * of edits. Copied whole for each, ten thousand of them in a stream of half a
+ * megabyte took minutes (the review of card 720). Two edits over the same bytes
+ * are a mistake, and said as one rather than written.
+ */
 export function splice(
   bytes: Uint8Array,
   edits: { start: number; end: number; text: string }[],
 ): Uint8Array {
-  const ordered = [...edits].sort((a, b) => b.start - a.start);
+  const ordered = [...edits].sort((a, b) => a.start - b.start);
   const encoder = new TextEncoder();
-  let out = bytes;
-
+  const parts: Uint8Array[] = [];
+  let at = 0;
+  let length = 0;
   for (const edit of ordered) {
+    if (edit.start < at) throw new Error('Two changes to the same part of a page.');
     const replacement = encoder.encode(edit.text);
-    const next = new Uint8Array(out.length - (edit.end - edit.start) + replacement.length);
-    next.set(out.subarray(0, edit.start), 0);
-    next.set(replacement, edit.start);
-    next.set(out.subarray(edit.end), edit.start + replacement.length);
-    out = next;
+    parts.push(bytes.subarray(at, edit.start), replacement);
+    length += edit.start - at + replacement.length;
+    at = edit.end;
   }
+  parts.push(bytes.subarray(at));
+  length += bytes.length - at;
 
+  const out = new Uint8Array(length);
+  let written = 0;
+  for (const part of parts) {
+    out.set(part, written);
+    written += part.length;
+  }
   return out;
 }
 

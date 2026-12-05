@@ -379,6 +379,12 @@ export async function applyRedactions(
       edits.push({ start: operation.start, end: operation.end, text: rewrite(operation, doomed) });
     }
 
+    // Properties of a shape that is not rewritten, here or anywhere it is opened.
+    if ([...marks, ...content.points].some((mark) => mark.malformed)) {
+      refused.push({ page: pageNumber, reason: t('this page cannot be read') });
+      continue;
+    }
+
     const attached = attachedTo(page, cleared, centres);
     if (edits.length === 0 && attached.length === 0) continue;
     changed = true;

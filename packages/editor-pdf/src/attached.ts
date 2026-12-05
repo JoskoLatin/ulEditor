@@ -27,6 +27,7 @@ import {
   PDFString,
 } from 'pdf-lib';
 import type { PDFDocument, PDFObject, PDFPage } from 'pdf-lib';
+import { t } from '@uleditor/i18n';
 
 import type { Point, Rect } from './annotations.js';
 import { decoded, mayDrawText } from './content.js';
@@ -283,10 +284,16 @@ export function scrubStructure(
 
   const seen = new Set<PDFDict>([root]);
   const stack: Node[] = [{ dict: root, page: null }];
+  /* As many children looked at as a tree of this file could have, and some: one
+     list shared by thousands of elements was gone through by each of them, for
+     minutes and a gigabyte (the review of card 720). */
+  let left = 4 * (doc.context.largestObjectNumber + 1) + 10_000;
   while (stack.length > 0) {
     const node = stack.pop()!;
     const raw = node.dict.lookup(name('K'));
     const kids = raw instanceof PDFArray ? raw.asArray().map((_, i) => raw.lookup(i)) : [raw];
+    left -= kids.length;
+    if (left < 0) throw new Error(t('The structure of this document is too tangled to change safely.'));
 
     for (const kid of kids) {
       if (kid instanceof PDFNumber) {

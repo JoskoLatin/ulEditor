@@ -161,6 +161,61 @@ async function operationsOf(bytes) {
   }
 }
 
+/* ── what the review of card 720 made of it ────────────────────────────── */
+
+{
+  /** The fixture's line drawn by this stream, with whatever `more` does to the file. */
+  const tagged = async (drawn, more = () => {}) => {
+    const doc = await PDFDocument.load(bytesOf(makeToUnicodePdf('Name and surname')));
+    const page = doc.getPages()[0];
+    page.node.set(PDFName.of('Contents'), doc.context.register(doc.context.stream(drawn)));
+    more(doc, page);
+    return doc.save({ useObjectStreams: false });
+  };
+  const LINE = 'BT /F1 12 Tf 30 110 Td (Name and surname) Tj ET';
+  const retype = async (source) => {
+    const [before] = await operationsOf(source);
+    const began = Date.now();
+    const outcome = await applyRetype(source, { page: 1, rect: before.bounds, before: 'Name and surname', after: 'Name and address' }, standard).catch((e) => ({ kind: 'threw', reason: e.message }));
+    return { ...outcome, took: Date.now() - began };
+  };
+
+  // A dictionary inside an array before the one the sequence has: rewritten, it took the array's end.
+  const array = await retype(await tagged(`/Span [<</X 1>>] <</MCID 0 /ActualText (Name and surname)>> BDC ${LINE} EMC 0 0 m 100 100 l S`));
+  check('properties of a shape that is not rewritten are refused, not broken', array.kind === 'refused', `${array.kind} ${array.reason ?? ''}`);
+
+  const huge = await retype(await tagged(`/Span <</MCID 12345678901234567890123 /ActualText (Name and surname)>> BDC ${LINE} EMC`));
+  check('and so is an MCID no number can be written back as', huge.kind === 'refused', `${huge.kind} ${huge.reason ?? ''}`);
+
+  // A link over the words led where the old ones did.
+  const linked = await retype(
+    await tagged(LINE, (doc, page) => {
+      const link = doc.context.register(doc.context.obj({ Type: 'Annot', Subtype: 'Link', Rect: [30, 105, 100, 125], A: { S: 'URI', URI: PDFString.of('mailto:old@example.org') } }));
+      page.node.set(PDFName.of('Annots'), doc.context.obj([link]));
+    }),
+  );
+  check('a line with a link over it is left to the route that takes the link away', linked.kind === 'refused', `${linked.kind} ${linked.reason ?? ''}`);
+
+  // Thousands of sequences, one inside another: each edit copied the whole stream.
+  const depth = 40_000;
+  const deep = await retype(await tagged(`${'/Span <</MCID 0>> BDC '.repeat(depth)}${LINE}${' EMC'.repeat(depth)}`));
+  check('a line inside forty thousand sequences is rewritten at once', deep.kind === 'done' && deep.took < 3000, `${deep.kind} in ${deep.took} ms`);
+
+  // One list of children shared by thousands of elements, each of which went through all of it.
+  const tangled = await retype(
+    await tagged(`/Span <</MCID 0>> BDC ${LINE} EMC`, (doc, page) => {
+      const { context } = doc;
+      const shared = context.nextRef();
+      const root = context.nextRef();
+      const elements = Array.from({ length: 3000 }, () => context.register(context.obj({ S: 'P', K: shared })));
+      context.assign(shared, context.obj([...elements, context.obj({ S: 'Span', Pg: page.ref, K: 0, ActualText: PDFString.of('Name and surname') })]));
+      context.assign(root, context.obj({ Type: 'StructTreeRoot', K: [elements[0]] }));
+      doc.catalog.set(PDFName.of('StructTreeRoot'), root);
+    }),
+  );
+  check('a structure that lists itself thousands of times is refused, and soon', tangled.kind !== 'done' && tangled.took < 5000, `${tangled.kind} in ${tangled.took} ms: ${tangled.reason ?? ''}`);
+}
+
 /* ── the pen ends where it did ───────────────────────────────────────── */
 
 {

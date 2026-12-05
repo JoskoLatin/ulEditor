@@ -77,7 +77,7 @@ import type { PDFPage } from 'pdf-lib';
 import { t } from '@uleditor/i18n';
 
 import type { Rect } from './annotations.js';
-import { dropReplacements, scrubStructure } from './attached.js';
+import { attachedTo, dropReplacements, scrubStructure } from './attached.js';
 import {
   boundsOfOperation,
   pageContentOrNothing,
@@ -934,6 +934,16 @@ export async function applyRetype(
   const marks = new Set<MarkedContent>();
   for (const changed of result.changed) {
     for (let at = changed.marks; at && !marks.has(at.mark); at = at.above) marks.add(at.mark);
+  }
+  if ([...marks].some((mark) => mark.malformed)) {
+    return { kind: 'refused', reason: t('That line is marked in a way this program does not rewrite.') };
+  }
+  /* A link over the words would lead where the old ones did: a corrected address
+     clicked went to the one it replaced. The other route takes the link away with
+     the line (the review of card 720). */
+  const areas = result.changed.map(boundsOfOperation).filter((area): area is Rect => area !== null);
+  if (attachedTo(page, areas, []).length > 0) {
+    return { kind: 'refused', reason: t('A link lies over that line, and goes with the old words.') };
   }
   const numbers = new Set<number>();
   for (const mark of marks) {
