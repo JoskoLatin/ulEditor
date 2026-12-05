@@ -22,7 +22,7 @@
  *   node tools/verify-pdf-retype.mjs
  */
 
-import { PDFDocument, PDFName } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFString, decodePDFRawStream } from 'pdf-lib';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
@@ -116,6 +116,48 @@ async function operationsOf(bytes) {
       names.length === 1 && names[0] === '/F1',
       names.join(' '),
     );
+  }
+}
+
+/* ── what the line said beside its glyphs ───────────────────────────── */
+
+{
+  /* The words a reader copies and searches can be written beside the glyphs, in the
+     sequence that holds them and in the structure tree above it. Retyped, the line
+     kept saying the old words there (card 720). */
+  const doc = await PDFDocument.load(bytesOf(makeToUnicodePdf('Name and surname')));
+  const page = doc.getPages()[0];
+  const { context } = doc;
+  const drawn = '/Q /MC0 BDC /P <</ActualText (Name and surname outer)>> BDC /Span <</MCID 0 /ActualText (Name and surname)>> BDC BT /F1 12 Tf 30 110 Td (Name and surname) Tj ET EMC EMC EMC';
+  page.node.set(PDFName.of('Contents'), context.register(context.stream(drawn)));
+  // And once in the page's resources, where the sequence names its properties.
+  page.node.Resources().set(PDFName.of('Properties'), context.obj({ MC0: { ActualText: PDFString.of('Name and surname shared') } }));
+  const root = context.nextRef();
+  const element = context.register(context.obj({ S: 'Span', P: root, Pg: page.ref, K: 0, ActualText: PDFString.of('Name and surname'), Alt: PDFString.of('surname') }));
+  const above = context.register(context.obj({ S: 'P', P: root, K: [element], ActualText: PDFString.of('Name and surname above') }));
+  context.assign(root, context.obj({ Type: 'StructTreeRoot', K: [above] }));
+  doc.catalog.set(PDFName.of('StructTreeRoot'), root);
+  const source = await doc.save({ useObjectStreams: false });
+
+  const [before] = await operationsOf(source);
+  const outcome = await applyRetype(source, { page: 1, rect: before.bounds, before: 'Name and surname', after: 'Name and address' }, standard);
+  check('a line with words beside its glyphs is rewritten', outcome.kind === 'done', outcome.kind);
+  if (outcome.kind === 'done') {
+    const written = await PDFDocument.load(outcome.bytes, { ignoreEncryption: true });
+    const contents = written.getPages()[0].node.lookup(PDFName.of('Contents'));
+    const stream = new TextDecoder('latin1').decode(decodePDFRawStream(contents).decode());
+    const tree = [...written.context.enumerateIndirectObjects()]
+      .map(([, object]) => object.toString())
+      .filter((text) => /\/S \/(?:Span|P)\b/.test(text))
+      .join(' ');
+    check(
+      'and none of them say the old words any more, in the page or in its structure',
+      !/surname/.test(stream.replace('(Name and address)', '')) && !/surname/.test(tree) && /MCID 0/.test(stream) &&
+        !/surname/.test(written.getPages()[0].node.Resources().lookup(PDFName.of('Properties')).toString()),
+      `${stream.slice(0, 120)} | ${tree.slice(0, 160)}`,
+    );
+    const [after] = await operationsOf(outcome.bytes);
+    check('while the line reads as it was typed', after.text === 'Name and address', String(after.text));
   }
 }
 

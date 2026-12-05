@@ -77,11 +77,13 @@ import type { PDFPage } from 'pdf-lib';
 import { t } from '@uleditor/i18n';
 
 import type { Rect } from './annotations.js';
+import { dropReplacements, scrubStructure } from './attached.js';
 import {
   boundsOfOperation,
   pageContentOrNothing,
   textOf,
   type FontInfo,
+  type MarkedContent,
   type PageContent,
   type TextOperation,
 } from './content.js';
@@ -726,7 +728,7 @@ function editsFor(
   line: Line,
   after: string,
   writer: Writer,
-): { edits: { start: number; end: number; text: string }[] } | { missing: string[] } {
+): { edits: { start: number; end: number; text: string }[]; changed: TextOperation[] } | { missing: string[] } {
   const before = line.text;
   const head = commonHead(before, after);
   const tail = commonTail(before, after, head);
@@ -863,7 +865,7 @@ function editsFor(
     });
   });
 
-  return { edits };
+  return { edits, changed: affected.map((segment) => segment.operation) };
 }
 
 /** The segment a bare insertion belongs to: the one it was typed at the end of. */
@@ -925,6 +927,22 @@ export async function applyRetype(
   const result = editsFor(line, spec.after, writerFor(operation.font, inventory, space));
   if ('missing' in result) return { kind: 'missing', chars: result.missing };
 
+  /* What the line said in words beside its glyphs, `/ActualText` and the like, said
+     the old words: a reader copies it, and searches it, instead of what is drawn.
+     It goes as it goes when text is deleted (`redact.ts`), from the sequence the
+     changed text stands in and from the structure tree above it (card 720). */
+  const marks = new Set<MarkedContent>();
+  for (const changed of result.changed) {
+    for (let at = changed.marks; at && !marks.has(at.mark); at = at.above) marks.add(at.mark);
+  }
+  const numbers = new Set<number>();
+  for (const mark of marks) {
+    if (mark.mcid !== null) numbers.add(mark.mcid);
+    if (mark.shared) dropReplacements(mark.shared);
+    if (mark.inline) result.edits.push({ ...mark.inline, text: mark.mcid === null ? '<<>>' : `<</MCID ${mark.mcid}>>` });
+  }
+
   replaceContents(doc, page, splice(content.bytes, result.edits));
+  if (numbers.size > 0) scrubStructure(doc, new Map([[page.ref, numbers]]), new Set());
   return { kind: 'done', bytes: await doc.save({ useObjectStreams: false }) };
 }
